@@ -13,6 +13,7 @@ export interface ConversionOverrides {
   landscape?: boolean;
   margins?: Partial<PdfMargins>;
   toc?: boolean;
+  cover?: boolean;
 }
 
 function isMap(v: unknown): v is FrontMatter {
@@ -29,6 +30,7 @@ function isMap(v: unknown): v is FrontMatter {
  *       landscape: true
  *       margins: 20mm          # or a map with top/right/bottom/left
  *       toc: false
+ *       cover: true
  *     ---
  */
 export function frontMatterOverrides(markdown: string): ConversionOverrides {
@@ -58,6 +60,7 @@ export function frontMatterOverrides(markdown: string): ConversionOverrides {
     out.margins = margins;
   }
   if (typeof pdf.toc === 'boolean') { out.toc = pdf.toc; }
+  if (typeof pdf.cover === 'boolean') { out.cover = pdf.cover; }
   return out;
 }
 
@@ -69,6 +72,7 @@ export function mergeOverrides(base: ConversionOverrides, top?: ConversionOverri
   if (top.format !== undefined) { out.format = top.format; }
   if (top.landscape !== undefined) { out.landscape = top.landscape; }
   if (top.toc !== undefined) { out.toc = top.toc; }
+  if (top.cover !== undefined) { out.cover = top.cover; }
   if (top.margins) { out.margins = { ...base.margins, ...top.margins }; }
   return out;
 }

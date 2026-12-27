@@ -7,13 +7,18 @@
  * table widths match the PDF. The webview updates as you type, follows the active
  * Markdown editor, and exposes a toolbar to change theme / page size / orientation
  * for a single export — plus Export to PDF and Export As… buttons.
+ *
+ * The "Exact pages" mode shows the PDF Chrome produces instead, refreshed after a
+ * typing pause. Either way the preview and the editor scroll together.
  */
 
 import * as vscode from 'vscode';
 import * as path from 'path';
 
+import { holdBrowser } from './browser';
 import { renderMarkdownBody, extractFrontMatterTitle, RenderOptions, ThemeName } from './markdown';
-import { PAGE_FORMATS, cssLengthToPx, pageGeometry } from './page';
+import { cssLengthToPx, pageGeometry } from './page';
+import { buildPreviewHtml } from './previewHtml';
 import {
   getConfig,
   getRenderOptions as buildRenderOptions,
@@ -22,7 +27,12 @@ import {
   mergeOverrides,
   resolveCustomCssPath,
   resolveOutputPath,
+  askForPdfPath,
   exportWithProgress,
+  fileJob,
+  renderTextToPdf,
+  saveForExport,
+  ConversionCancelled,
   ConversionOverrides,
   PageFormat,
 } from './convert';
@@ -36,14 +46,19 @@ export function isMarkdownDocument(doc: vscode.TextDocument | undefined): boolea
   return ext === '.md' || ext === '.markdown';
 }
 
-function getNonce(): string {
-  let text = '';
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  for (let i = 0; i < 32; i++) {
-    text += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return text;
+type PreviewMode = 'fast' | 'exact';
+
+/** State the webview persists so the panel survives window reloads. */
+interface SavedState {
+  doc?: string;
+  overrides?: ConversionOverrides;
+  mode?: PreviewMode;
 }
+
+/** Ignore the scroll event our own scrolling causes on the other side. */
+const SYNC_QUIET_MS = 250;
+/** Typing pause before the exact preview is rendered again. */
+const EXACT_DELAY_MS = 600;
 
 /** Whether `child` is `parent` or inside it (case-insensitive on Windows). */
 function isInside(parent: string, child: string): boolean {
@@ -65,6 +80,13 @@ export class PreviewPanel {
   private roots: vscode.Uri[] = [];
   private updateTimer: NodeJS.Timeout | undefined;
   private busy = false;
+  private mode: PreviewMode = 'fast';
+  private exactTimer: NodeJS.Timeout | undefined;
+  private exactRun: vscode.CancellationTokenSource | undefined;
+  /** The exact pages are outdated (text changed while the panel was hidden or in fast mode). */
+  private exactStale = true;
+  private editorQuietUntil = 0;
+  private readonly releaseBrowser = holdBrowser();
 
   public static createOrShow(
     extensionUri: vscode.Uri,
@@ -102,10 +124,10 @@ export class PreviewPanel {
     extensionUri: vscode.Uri,
     extensionPath: string,
     document: vscode.TextDocument,
-    overrides?: ConversionOverrides
+    saved: SavedState = {}
   ): void {
     PreviewPanel.current?.panel.dispose();
-    PreviewPanel.current = new PreviewPanel(panel, extensionUri, extensionPath, document, overrides);
+    PreviewPanel.current = new PreviewPanel(panel, extensionUri, extensionPath, document, saved);
   }
 
   private static resourceRoots(extensionUri: vscode.Uri, docUri: vscode.Uri): vscode.Uri[] {
@@ -126,16 +148,16 @@ export class PreviewPanel {
     extensionUri: vscode.Uri,
     extensionPath: string,
     document: vscode.TextDocument,
-    overrides?: ConversionOverrides
+    saved: SavedState = {}
   ) {
     this.panel = panel;
     this.extensionUri = extensionUri;
     this.extensionPath = extensionPath;
     this.docUri = document.uri;
-    if (overrides) { this.overrides = { ...overrides }; }
+    this.overrides = { ...saved.overrides };
+    this.mode = saved.mode === 'exact' ? 'exact' : 'fast';
 
     this.applyWebviewOptions();
-    this.panel.webview.html = this.buildHtml();
 
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
 
@@ -152,6 +174,24 @@ export class PreviewPanel {
           this.scheduleUpdate();
         }
       },
+      null,
+      this.disposables
+    );
+
+    // Scroll along with the editor.
+    vscode.window.onDidChangeTextEditorVisibleRanges(
+      (e) => {
+        if (e.textEditor.document.uri.toString() === this.docUri.toString() && Date.now() > this.editorQuietUntil) {
+          this.scrollToEditor(e.textEditor);
+        }
+      },
+      null,
+      this.disposables
+    );
+
+    // Exact pages are not rendered while nobody can see them.
+    this.panel.onDidChangeViewState(
+      () => { if (this.panel.visible && this.exactStale) { this.scheduleExact(0); } },
       null,
       this.disposables
     );
@@ -178,6 +218,49 @@ export class PreviewPanel {
       null,
       this.disposables
     );
+
+    const { webview } = this.panel;
+    webview.html = buildPreviewHtml({
+      cspSource: webview.cspSource,
+      url: (p) => webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'out', ...p.split('/'))).toString(),
+    });
+  }
+
+  private get scrollSync(): boolean {
+    return getConfig(this.docUri).get<boolean>('preview.scrollSync', true);
+  }
+
+  private editor(): vscode.TextEditor | undefined {
+    return vscode.window.visibleTextEditors.find((e) => e.document.uri.toString() === this.docUri.toString());
+  }
+
+  /** Scroll the preview to the first line visible in the editor. */
+  private scrollToEditor(editor: vscode.TextEditor | undefined): void {
+    const line = editor?.visibleRanges[0]?.start.line;
+    if (line !== undefined && this.scrollSync) {
+      this.panel.webview.postMessage({ type: 'scrollTo', line });
+    }
+  }
+
+  /** Scroll the editor to a line reported by the preview. */
+  private scrollEditorTo(line: number): void {
+    const editor = this.editor();
+    if (!editor || !this.scrollSync) { return; }
+    this.editorQuietUntil = Date.now() + SYNC_QUIET_MS;
+    const target = Math.min(Math.max(0, Math.floor(line)), editor.document.lineCount - 1);
+    editor.revealRange(new vscode.Range(target, 0, target, 0), vscode.TextEditorRevealType.AtTop);
+  }
+
+  /** Double-click in the preview: put the cursor on that line. */
+  private async revealLine(line: number): Promise<void> {
+    const doc = await this.loadDocument();
+    if (!doc) { return; }
+    const position = new vscode.Position(Math.min(Math.max(0, line), doc.lineCount - 1), 0);
+    this.editorQuietUntil = Date.now() + SYNC_QUIET_MS;
+    await vscode.window.showTextDocument(doc, {
+      viewColumn: this.editor()?.viewColumn ?? vscode.ViewColumn.One,
+      selection: new vscode.Range(position, position),
+    });
   }
 
   /** (Re)apply resource roots for the current document (its folder, workspace, custom CSS folder). */
@@ -241,6 +324,7 @@ export class PreviewPanel {
       toAssetUri,
       // Images the webview can load directly are referenced, not re-embedded on every keystroke.
       canServe: (absPath: string) => rootPaths.some((root) => isInside(root, absPath)),
+      sourceLines: true,
     };
   }
 
@@ -261,7 +345,8 @@ export class PreviewPanel {
       const opts = this.getRenderOptions(overrides);
       const pdf = getPdfOptions(config, opts.theme, overrides);
       const geometry = pageGeometry(pdf.format, pdf.landscape, pdf.margins, pdf.scale);
-      const { content, styles, hasMermaid } = renderMarkdownBody(text, opts);
+      const fallbackTitle = path.basename(this.docUri.fsPath, path.extname(this.docUri.fsPath));
+      const { content, styles, hasMermaid } = renderMarkdownBody(text, opts, fallbackTitle);
       payload = {
         type: 'update',
         content,
@@ -270,11 +355,16 @@ export class PreviewPanel {
         hasMermaid,
         mermaidTheme: pdf.mermaidTheme,
         resetScroll,
+        mode: this.mode,
+        tables: pdf.tables,
+        lineCount: doc.lineCount,
+        scrollSync: this.scrollSync,
         // Effective values keep the toolbar in sync with settings and front matter.
         toolbar: { theme: opts.theme, format: pdf.format, landscape: pdf.landscape },
         page: {
           width: geometry.pageWidth,
           contentWidth: geometry.contentWidth,
+          contentHeight: geometry.contentHeight,
           scale: pdf.scale,
           margins: {
             top: cssLengthToPx(pdf.margins.top),
@@ -284,7 +374,7 @@ export class PreviewPanel {
           },
         },
         // Persisted by the webview (setState) so the panel survives window reloads.
-        state: { doc: this.docUri.toString(), overrides: this.overrides },
+        state: { doc: this.docUri.toString(), overrides: this.overrides, mode: this.mode } as SavedState,
       };
     } catch (err) {
       payload = {
@@ -293,12 +383,63 @@ export class PreviewPanel {
       };
     }
     this.panel.webview.postMessage(payload);
+    if (resetScroll) { this.scrollToEditor(this.editor()); }
+
+    this.exactStale = true;
+    this.scheduleExact(resetScroll ? 0 : EXACT_DELAY_MS, resetScroll);
+  }
+
+  /** (Re)render the exact pages after a pause, dropping any render that is now outdated. */
+  private scheduleExact(delay: number, resetScroll = false): void {
+    if (this.mode !== 'exact' || !this.panel.visible) { return; }
+    if (this.exactTimer) { clearTimeout(this.exactTimer); }
+    this.exactRun?.cancel();
+    this.exactTimer = setTimeout(() => this.renderExact(resetScroll), delay);
+  }
+
+  private async renderExact(resetScroll: boolean): Promise<void> {
+    const doc = await this.loadDocument();
+    if (!doc || PreviewPanel.current !== this) { return; }
+    const run = new vscode.CancellationTokenSource();
+    this.exactRun = run;
+    this.exactStale = false;
+    const { webview } = this.panel;
+    webview.postMessage({ type: 'rendering', value: true });
+    try {
+      const { data, headings } = await renderTextToPdf(
+        doc.getText(), this.docUri.fsPath, this.extensionPath, this.overrides, run.token
+      );
+      // A copy, because VS Code only transfers plain Uint8Arrays as binary.
+      if (this.exactRun === run) {
+        webview.postMessage({ type: 'pdf', data: new Uint8Array(data), headings, resetScroll });
+      }
+    } catch (err) {
+      if (this.exactRun === run && !(err instanceof ConversionCancelled)) {
+        webview.postMessage({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+      }
+    } finally {
+      if (this.exactRun === run) { webview.postMessage({ type: 'rendering', value: false }); }
+      run.dispose();
+    }
   }
 
   private async handleMessage(msg: any): Promise<void> {
     switch (msg?.type) {
       case 'ready':
-        this.update();
+        await this.update(true);
+        break;
+      case 'scrolled':
+        this.scrollEditorTo(Number(msg.line) || 0);
+        break;
+      case 'revealLine':
+        await this.revealLine(Number(msg.line) || 0);
+        break;
+      case 'setMode':
+        this.mode = msg.value === 'exact' ? 'exact' : 'fast';
+        this.exactRun?.cancel();
+        // The update also stores the choice in the webview state.
+        await this.update();
+        if (this.mode === 'exact') { this.scheduleExact(0); }
         break;
       case 'setTheme':
         this.overrides.theme = msg.value as ThemeName;
@@ -372,268 +513,33 @@ export class PreviewPanel {
       vscode.window.showErrorMessage('MD to PDF: save the file to disk before exporting it.');
       return;
     }
-    if (doc.isDirty) {
-      await doc.save();
-    }
+    await saveForExport(doc);
 
     const filePath = this.docUri.fsPath;
 
     let saveAs: string | undefined;
     if (pickLocation) {
       const defaultPath = resolveOutputPath(filePath, getConfig(this.docUri));
-      const target = await vscode.window.showSaveDialog({
-        defaultUri: vscode.Uri.file(defaultPath),
-        filters: { PDF: ['pdf'] },
-        saveLabel: 'Export PDF',
-      });
-      if (!target) { return; }
-      saveAs = target.fsPath;
+      saveAs = await askForPdfPath(defaultPath);
+      if (!saveAs) { return; }
     }
 
     this.busy = true;
     this.panel.webview.postMessage({ type: 'exporting', value: true });
     try {
-      await exportWithProgress(filePath, this.extensionPath, this.overrides, saveAs);
+      await exportWithProgress(fileJob(filePath, this.extensionPath, this.overrides, saveAs));
     } finally {
       this.busy = false;
       this.panel.webview.postMessage({ type: 'exporting', value: false });
     }
   }
 
-  private buildHtml(): string {
-    const webview = this.panel.webview;
-    const nonce = getNonce();
-    const cspSource = webview.cspSource;
-    const mermaidUri = webview.asWebviewUri(
-      vscode.Uri.joinPath(this.extensionUri, 'out', 'mermaid', 'mermaid.esm.min.mjs')
-    );
-
-    const themeOption = (value: string, label: string) => `<option value="${value}">${label}</option>`;
-    const formatOption = (value: string) => `<option value="${value}">${value}</option>`;
-
-    return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data: https:; media-src ${cspSource} https:; style-src ${cspSource} 'unsafe-inline'; font-src ${cspSource} data:; script-src ${cspSource} 'nonce-${nonce}' 'unsafe-eval'; connect-src ${cspSource};">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>PDF Preview</title>
-  <style>
-    :root { color-scheme: light dark; }
-    html, body { height: 100%; margin: 0; padding: 0; }
-    body {
-      display: flex; flex-direction: column;
-      background: var(--vscode-editor-background);
-      color: var(--vscode-foreground);
-      font-family: var(--vscode-font-family);
-    }
-    /* Toolbar/chrome use ID selectors with explicit color so the injected
-       document theme CSS (bare body/:root rules) cannot clobber them. */
-    #toolbar {
-      display: flex; align-items: center; gap: 8px;
-      padding: 6px 10px; flex: 0 0 auto;
-      background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
-      color: var(--vscode-foreground);
-      font-family: var(--vscode-font-family); line-height: normal;
-      border-bottom: 1px solid var(--vscode-widget-border, rgba(128,128,128,0.35));
-      flex-wrap: wrap;
-    }
-    #toolbar label, #toolbar span { color: var(--vscode-foreground); font-size: 12px; }
-    #toolbar label { opacity: 0.85; }
-    #toolbar select, #toolbar button {
-      font-size: 12px; padding: 3px 8px; border-radius: 4px;
-      border: 1px solid var(--vscode-button-border, transparent);
-      background: var(--vscode-button-secondaryBackground, var(--vscode-input-background));
-      color: var(--vscode-button-secondaryForeground, var(--vscode-input-foreground));
-      cursor: pointer;
-    }
-    #toolbar .spacer { flex: 1 1 auto; }
-    #toolbar button.primary {
-      background: var(--vscode-button-background);
-      color: var(--vscode-button-foreground);
-      border: none;
-    }
-    #toolbar button:disabled { opacity: 0.5; cursor: default; }
-    #scroll { flex: 1 1 auto; overflow: auto; padding: 24px; background: var(--vscode-editor-background); box-sizing: border-box; }
-    #page {
-      margin: 0 auto;
-      /* Follow the document theme's canvas so dark themes stay readable. */
-      background: var(--color-canvas-default, #ffffff);
-      box-shadow: 0 2px 14px rgba(0,0,0,0.25);
-      border-radius: 2px;
-      box-sizing: border-box;
-      width: 794px; padding: 57px;
-    }
-    #content { box-sizing: border-box; }
-    #status { font-size: 12px; opacity: 0.7; padding: 0 6px; }
-    #error {
-      display: none; margin: 12px auto; max-width: 880px;
-      padding: 12px 16px; border-radius: 6px;
-      background: var(--vscode-inputValidation-errorBackground, #5a1d1d);
-      border: 1px solid var(--vscode-inputValidation-errorBorder, #be1100);
-      white-space: pre-wrap; font-family: var(--vscode-editor-font-family, monospace);
-    }
-  </style>
-  <style id="doc-styles"></style>
-</head>
-<body>
-  <div id="toolbar">
-    <label for="theme">Theme</label>
-    <select id="theme">
-      ${themeOption('github-light', 'GitHub Light')}
-      ${themeOption('github-dark', 'GitHub Dark')}
-      ${themeOption('academic', 'Academic')}
-    </select>
-    <label for="format">Page</label>
-    <select id="format">
-      ${PAGE_FORMATS.map(formatOption).join('')}
-    </select>
-    <label><input type="checkbox" id="landscape"> Landscape</label>
-    <span id="status"></span>
-    <span class="spacer"></span>
-    <button id="exportAs">Export As…</button>
-    <button id="export" class="primary">⤓ Export to PDF</button>
-  </div>
-  <div id="scroll">
-    <div id="error"></div>
-    <div id="page"><div id="content" class="markdown-body"></div></div>
-  </div>
-  <script nonce="${nonce}">
-    const vscode = acquireVsCodeApi();
-    const MERMAID_URL = ${JSON.stringify(mermaidUri.toString()).replace(/</g, '\\u003c')};
-    const docStyles = document.getElementById('doc-styles');
-    const scrollEl = document.getElementById('scroll');
-    const content = document.getElementById('content');
-    const page = document.getElementById('page');
-    const errorBox = document.getElementById('error');
-    const statusEl = document.getElementById('status');
-    const exportBtn = document.getElementById('export');
-    const exportAsBtn = document.getElementById('exportAs');
-    const themeSel = document.getElementById('theme');
-    const formatSel = document.getElementById('format');
-    const landscapeBox = document.getElementById('landscape');
-    let mermaidMod = null;
-    let generation = 0;
-    let pageInfo = null;
-
-    async function runMermaid(theme, gen) {
-      if (!content.querySelector('pre.mermaid')) { return; }
-      try {
-        if (!mermaidMod) {
-          const mod = await import(MERMAID_URL);
-          mermaidMod = mod.default || mod;
-        }
-        if (gen !== generation) { return; }
-        mermaidMod.initialize({ startOnLoad: false, theme, securityLevel: 'strict' });
-        const nodes = Array.from(content.querySelectorAll('pre.mermaid'));
-        for (const node of nodes) {
-          if (gen !== generation) { return; }   // a newer render replaced the content
-          try { await mermaidMod.run({ nodes: [node] }); }
-          catch (e) { console.error('Mermaid preview failed:', e); }
-        }
-      } catch (e) {
-        console.error('Mermaid preview failed:', e);
-      }
-    }
-
-    /** Shrink display equations wider than the page, exactly like the PDF export. */
-    function fitWideMath() {
-      content.querySelectorAll('.katex-display').forEach((el) => {
-        el.style.zoom = '';
-        const inner = el.firstElementChild;
-        if (inner && inner.scrollWidth > el.clientWidth + 1) {
-          el.style.zoom = String(el.clientWidth / inner.scrollWidth);
-        }
-      });
-    }
-
-    /** Size the sheet to the real paper and shrink it to fit the panel when needed. */
-    function layoutPage() {
-      if (!pageInfo) { return; }
-      const m = pageInfo.margins;
-      page.style.width = pageInfo.width + 'px';
-      page.style.padding = m.top + 'px ' + m.right + 'px ' + m.bottom + 'px ' + m.left + 'px';
-      content.style.width = pageInfo.contentWidth + 'px';
-      content.style.zoom = String(pageInfo.scale || 1);
-      const available = scrollEl.clientWidth - 48;
-      page.style.zoom = String(Math.min(1, available / pageInfo.width));
-    }
-    new ResizeObserver(layoutPage).observe(scrollEl);
-
-    // Links: #anchors scroll inside the preview; everything else is opened by the
-    // extension (web links externally, relative files in VS Code). Capture phase so
-    // the webview host does not navigate the frame first.
-    window.addEventListener('click', (e) => {
-      const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
-      if (!a || !content.contains(a)) { return; }
-      const href = a.getAttribute('href') || '';
-      e.preventDefault();
-      e.stopPropagation();
-      if (href.startsWith('#')) {
-        const raw = href.slice(1);
-        let decoded = raw;
-        try { decoded = decodeURIComponent(raw); } catch (_) { /* keep raw */ }
-        const target = document.getElementById(raw) || document.getElementById(decoded) ||
-          document.getElementsByName(decoded)[0];
-        if (target) { target.scrollIntoView({ block: 'start' }); }
-        return;
-      }
-      vscode.postMessage({ type: 'openLink', href });
-    }, true);
-
-    window.addEventListener('message', (event) => {
-      const msg = event.data;
-      if (msg.type === 'update') {
-        const gen = ++generation;
-        const scrollTop = scrollEl.scrollTop;
-        errorBox.style.display = 'none';
-        docStyles.textContent = msg.styles;
-        content.className = 'markdown-body ' + msg.bodyClass;
-        content.innerHTML = msg.content;
-        themeSel.value = msg.toolbar.theme;
-        formatSel.value = msg.toolbar.format;
-        landscapeBox.checked = msg.toolbar.landscape;
-        pageInfo = msg.page;
-        layoutPage();
-        fitWideMath();
-        scrollEl.scrollTop = msg.resetScroll ? 0 : scrollTop;
-        if (msg.state) { vscode.setState(msg.state); }
-        if (msg.hasMermaid) {
-          runMermaid(msg.mermaidTheme, gen).then(() => {
-            if (gen === generation && !msg.resetScroll) { scrollEl.scrollTop = scrollTop; }
-          });
-        }
-      } else if (msg.type === 'error') {
-        errorBox.style.display = 'block';
-        errorBox.textContent = 'Preview error:\\n' + msg.message;
-      } else if (msg.type === 'exporting') {
-        exportBtn.disabled = msg.value;
-        exportAsBtn.disabled = msg.value;
-        statusEl.textContent = msg.value ? 'Exporting…' : '';
-      }
-    });
-
-    themeSel.addEventListener('change', (e) => {
-      vscode.postMessage({ type: 'setTheme', value: e.target.value });
-    });
-    formatSel.addEventListener('change', (e) => {
-      vscode.postMessage({ type: 'setFormat', value: e.target.value });
-    });
-    landscapeBox.addEventListener('change', (e) => {
-      vscode.postMessage({ type: 'setOrientation', value: e.target.checked });
-    });
-    exportBtn.addEventListener('click', () => vscode.postMessage({ type: 'export' }));
-    exportAsBtn.addEventListener('click', () => vscode.postMessage({ type: 'exportAs' }));
-
-    vscode.postMessage({ type: 'ready' });
-  </script>
-</body>
-</html>`;
-  }
-
   private dispose(): void {
     if (PreviewPanel.current === this) { PreviewPanel.current = undefined; }
     if (this.updateTimer) { clearTimeout(this.updateTimer); }
+    if (this.exactTimer) { clearTimeout(this.exactTimer); }
+    this.exactRun?.cancel();
+    this.releaseBrowser();
     this.panel.dispose();
     while (this.disposables.length) {
       this.disposables.pop()?.dispose();
@@ -652,7 +558,7 @@ export class PreviewPanelSerializer implements vscode.WebviewPanelSerializer {
   ) { }
 
   async deserializeWebviewPanel(panel: vscode.WebviewPanel, state: unknown): Promise<void> {
-    const saved = (state ?? {}) as { doc?: string; overrides?: ConversionOverrides };
+    const saved = (state ?? {}) as SavedState;
 
     let document: vscode.TextDocument | undefined;
     if (typeof saved.doc === 'string') {
@@ -671,6 +577,6 @@ export class PreviewPanelSerializer implements vscode.WebviewPanelSerializer {
       return;
     }
 
-    PreviewPanel.revive(panel, this.extensionUri, this.extensionPath, document, saved.overrides);
+    PreviewPanel.revive(panel, this.extensionUri, this.extensionPath, document, saved);
   }
 }

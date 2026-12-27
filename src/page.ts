@@ -70,6 +70,8 @@ export interface PageGeometry {
   pageHeight: number;
   /** Width available to content (page width minus left/right margins), in CSS px, before `scale`. */
   contentWidth: number;
+  /** Height available to content on one page, in CSS px, before `scale`. */
+  contentHeight: number;
 }
 
 export function pageGeometry(format: PageFormat, landscape: boolean, margins: PdfMargins, scale = 1): PageGeometry {
@@ -79,5 +81,11 @@ export function pageGeometry(format: PageFormat, landscape: boolean, margins: Pd
   const pageHeight = (landscape ? wMm : hMm) * mm;
   const content = pageWidth - cssLengthToPx(margins.left) - cssLengthToPx(margins.right);
   // Chrome lays the document out at (content width / scale) so it fits once scaled.
-  return { pageWidth, pageHeight, contentWidth: Math.max(50, content / (scale || 1)) };
+  const height = pageHeight - cssLengthToPx(margins.top) - cssLengthToPx(margins.bottom);
+  return {
+    pageWidth,
+    pageHeight,
+    contentWidth: Math.max(50, content / (scale || 1)),
+    contentHeight: Math.max(50, height / (scale || 1)),
+  };
 }

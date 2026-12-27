@@ -39,6 +39,9 @@ for (const dir of ['cmaps', 'standard_fonts', 'wasm']) {
   if (existsSync(src)) { copyDir(src, join(out, 'pdfjs', dir)); }
 }
 
+// --- Our own webview / in-page modules ---
+copyDir(join(root, 'src/webview'), join(out, 'webview'));
+
 // --- KaTeX (math rendering) ---
 // Copy the CSS/fonts of the exact KaTeX build the markdown plugin renders with
 // (it may ship its own nested copy); mismatched CSS misplaces glyphs.

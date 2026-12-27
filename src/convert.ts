@@ -15,6 +15,7 @@ import * as os from 'os';
 import { pathToFileURL } from 'url';
 
 import {
+  Heading,
   renderMarkdownToHtml,
   RenderOptions,
   FontOptions,
@@ -27,15 +28,19 @@ import {
   DEFAULT_MARGINS,
   normalizeMargins,
 } from './page';
+import { MergeOptions, MergeSource, renderMergedHtml } from './merge';
+import { themeInfo } from './themes';
 import {
-  convertHtmlToPdf,
   ConversionCancelled,
   HeaderFooterConfig,
   PdfLockedError,
   PdfOptions,
+  PdfResult,
+  renderHtmlToPdf,
+  writeFileAtomic,
 } from './pdf';
 import { ConversionOverrides, frontMatterOverrides, mergeOverrides } from './overrides';
-import { PdfViewerProvider } from './pdfViewer';
+import { closeViewer, expectPdf, PdfViewerProvider } from './pdfViewer';
 
 export { PageFormat, PdfMargins, DEFAULT_MARGINS, PdfOptions, ConversionCancelled, PdfLockedError };
 export { ConversionOverrides, frontMatterOverrides, mergeOverrides };
@@ -44,10 +49,20 @@ export { ConversionOverrides, frontMatterOverrides, mergeOverrides };
 // Types
 // ============================================
 
-export interface ConversionResult {
+export interface ConversionResult extends PdfResult {
   pdfPath: string;
-  /** Non-fatal problems (e.g. Mermaid diagrams that failed to render). */
-  warnings: string[];
+}
+
+/** One PDF to produce: a single Markdown file or several merged ones. */
+export interface ExportJob {
+  /** Markdown file whose folder settings apply. */
+  source: string;
+  /** Shown while exporting. */
+  label: string;
+  pdfPath: string;
+  render(token?: vscode.CancellationToken): Promise<PdfResult>;
+  /** The same job writing somewhere else (after a locked file). */
+  saveTo(pdfPath: string): ExportJob;
 }
 
 // ============================================
@@ -60,6 +75,10 @@ let outputChannel: vscode.OutputChannel | undefined;
 export function getOutputChannel(): vscode.OutputChannel {
   outputChannel ??= vscode.window.createOutputChannel('MD to PDF');
   return outputChannel;
+}
+
+function formatTimings(timings: Record<string, number>): string {
+  return Object.entries(timings).map(([name, ms]) => `${name} ${ms}ms`).join(', ');
 }
 
 export function log(message: string): void {
@@ -190,6 +209,7 @@ export function getRenderOptions(
     codeWrap: config.get<boolean>('codeBlocks.wordWrap', true),
     tablesWide: config.get<WideTableMode>('tables.wide', 'wrap'),
     expandDetails: config.get<boolean>('expandDetails', true),
+    cover: overrides?.cover ?? config.get<boolean>('coverPage', false),
   };
 }
 
@@ -197,7 +217,7 @@ export function getRenderOptions(
 export function resolveMermaidTheme(config: vscode.WorkspaceConfiguration, theme: ThemeName): string {
   const configured = config.get<string>('mermaid.theme', 'auto');
   if (configured === 'auto') {
-    return theme === 'github-dark' ? 'dark' : theme === 'academic' ? 'neutral' : 'default';
+    return themeInfo(theme).mermaid;
   }
   return configured;
 }
@@ -219,6 +239,8 @@ export function getPdfOptions(
     header: config.get<HeaderFooterConfig>('header', { enabled: false }),
     footer: config.get<HeaderFooterConfig>('footer', { enabled: false }),
     mermaidTheme: resolveMermaidTheme(config, theme),
+    tables: config.get<WideTableMode>('tables.wide', 'wrap'),
+    bookmarks: config.get<boolean>('bookmarks', true),
   };
 }
 
@@ -231,7 +253,8 @@ export function getPdfOptions(
 export function resolveOutputPath(
   filePath: string,
   config: vscode.WorkspaceConfiguration,
-  saveAs?: string
+  saveAs?: string,
+  alwaysOverwrite = false
 ): string {
   if (saveAs) { return saveAs; }
 
@@ -241,7 +264,7 @@ export function resolveOutputPath(
 
   let pdfPath = path.join(outDir, `${name}.pdf`);
 
-  if (fs.existsSync(pdfPath) && config.get<string>('onFileExists', 'overwrite') === 'newFile') {
+  if (!alwaysOverwrite && fs.existsSync(pdfPath) && config.get<string>('onFileExists', 'overwrite') === 'newFile') {
     let counter = 1;
     while (fs.existsSync(pdfPath)) {
       pdfPath = path.join(outDir, `${name}-${counter}.pdf`);
@@ -259,85 +282,164 @@ export function resolveOutputDirectory(filePath: string, config: vscode.Workspac
   return expandPathVars(setting, filePath, path.dirname(filePath));
 }
 
-/**
- * Core: render a single markdown file (as saved on disk) to a PDF.
- */
-export async function renderFileToPdf(
+/** Render Markdown text (which may have unsaved changes) to PDF bytes. */
+export async function renderTextToPdf(
+  text: string,
+  filePath: string,
+  extensionPath: string,
+  overrides?: ConversionOverrides,
+  token?: vscode.CancellationToken
+): Promise<PdfResult & { headings: Heading[] }> {
+  const config = getConfig(filePath);
+  const effective = mergeOverrides(frontMatterOverrides(text), overrides);
+  const renderOpts = getRenderOptions(config, extensionPath, filePath, effective);
+  const pdfOpts = getPdfOptions(config, renderOpts.theme, effective);
+  const title = path.basename(filePath, path.extname(filePath));
+
+  // Only file-based module scripts (the bundled Mermaid) may run; Chrome rejects
+  // path-scoped file: sources, so the scheme is the narrowest usable source.
+  const { html, hasMermaid, headings } = renderMarkdownToHtml(text, title, renderOpts, 'file:');
+  const result = await renderHtmlToPdf(html, filePath, hasMermaid, extensionPath, pdfOpts, token);
+  return { ...result, headings };
+}
+
+/** Export job for one Markdown file, as saved on disk. */
+export function fileJob(
   filePath: string,
   extensionPath: string,
   overrides?: ConversionOverrides,
   saveAs?: string,
-  token?: vscode.CancellationToken
-): Promise<ConversionResult> {
-  const config = getConfig(filePath);
-  const title = path.basename(filePath, path.extname(filePath));
-  const markdownContent = fs.readFileSync(filePath, 'utf-8');
-
-  const effective = mergeOverrides(frontMatterOverrides(markdownContent), overrides);
-  const renderOpts = getRenderOptions(config, extensionPath, filePath, effective);
-  const pdfOpts = getPdfOptions(config, renderOpts.theme, effective);
-
-  // Only file-based module scripts (the bundled Mermaid) may run; Chrome rejects
-  // path-scoped file: sources, so the scheme is the narrowest usable source.
-  const { html, hasMermaid } = renderMarkdownToHtml(markdownContent, title, renderOpts, 'file:');
-
-  const pdfPath = resolveOutputPath(filePath, config, saveAs);
-  const warnings = await convertHtmlToPdf(html, pdfPath, filePath, hasMermaid, extensionPath, pdfOpts, token);
-
-  return { pdfPath, warnings };
+  alwaysOverwrite = false
+): ExportJob {
+  return {
+    source: filePath,
+    label: path.basename(filePath),
+    pdfPath: resolveOutputPath(filePath, getConfig(filePath), saveAs, alwaysOverwrite),
+    render: (token) =>
+      renderTextToPdf(fs.readFileSync(filePath, 'utf-8'), filePath, extensionPath, overrides, token),
+    saveTo: (pdfPath) => fileJob(filePath, extensionPath, overrides, pdfPath),
+  };
 }
 
-function reportWarnings(filePath: string, warnings: string[]): void {
+/** Export job for several Markdown files combined, in order, into one PDF. */
+export function mergeJob(
+  files: string[],
+  extensionPath: string,
+  pdfPath: string,
+  overrides?: ConversionOverrides
+): ExportJob {
+  return {
+    source: files[0],
+    label: `${files.length} files`,
+    pdfPath,
+    render: async (token) => {
+      // One PDF has one theme and page size: the settings that apply to the first file.
+      const config = getConfig(files[0]);
+      const optionsFor = (file: string) => getRenderOptions(config, extensionPath, file, overrides);
+      const sources: MergeSource[] = files.map((file) => ({ filePath: file, content: fs.readFileSync(file, 'utf-8') }));
+      const merge: MergeOptions = {
+        title: path.basename(pdfPath, path.extname(pdfPath)),
+        contentsPage: config.get<boolean>('merge.contentsPage', true),
+      };
+      const { html, hasMermaid } = renderMergedHtml(sources, optionsFor, merge, 'file:');
+      const pdfOpts = getPdfOptions(config, optionsFor(files[0]).theme, overrides);
+      return renderHtmlToPdf(html, pdfPath, hasMermaid, extensionPath, pdfOpts, token);
+    },
+    saveTo: (target) => mergeJob(files, extensionPath, target, overrides),
+  };
+}
+
+/** Run a job: render, write the file, and hand the result to an open viewer. */
+export async function runJob(job: ExportJob, token?: vscode.CancellationToken): Promise<ConversionResult> {
+  const expected = expectPdf(job.pdfPath);
+  try {
+    const result = await job.render(token);
+    writeFileAtomic(job.pdfPath, result.data);
+    expected.ready(result.data);
+    log(`Converted ${job.source} → ${job.pdfPath} (${formatTimings(result.timings)})`);
+    for (const w of result.warnings) { log(`${job.label}: ${w}`); }
+    return { ...result, pdfPath: job.pdfPath };
+  } catch (err) {
+    expected.failed();
+    throw err;
+  }
+}
+
+// ============================================
+// Saving before an export
+// ============================================
+
+const savingForExport = new Set<string>();
+
+/** Whether this save was made by an export (so "export on save" must not run again). */
+export function isExportSave(uri: vscode.Uri): boolean {
+  return savingForExport.has(uri.toString());
+}
+
+/** Save a document with unsaved changes so the export matches what the user sees. */
+export async function saveForExport(doc: vscode.TextDocument): Promise<void> {
+  if (!doc.isDirty) { return; }
+  const key = doc.uri.toString();
+  savingForExport.add(key);
+  try {
+    await doc.save();
+  } finally {
+    savingForExport.delete(key);
+  }
+}
+
+function reportWarnings(label: string, warnings: string[]): void {
   if (!warnings.length) { return; }
-  for (const w of warnings) { log(`${path.basename(filePath)}: ${w}`); }
   vscode.window
     .showWarningMessage(
-      `MD to PDF: ${warnings.length} problem(s) while rendering ${path.basename(filePath)} — ${warnings[0]}`,
+      `MD to PDF: ${warnings.length} problem(s) while rendering ${label}: ${warnings[0]}`,
       'Show Log'
     )
     .then((action) => { if (action === 'Show Log') { getOutputChannel().show(); } }, console.error);
 }
 
 /**
- * Run a single-file export with a (cancellable) progress notification, honoring
+ * Run an export with a (cancellable) progress notification, honoring
  * openAfterConversion, then offer follow-up actions.
  *
- * The progress notification ends as soon as the PDF is written; the success
- * toast is fire-and-forget so auto-open never waits on the user dismissing it.
- * Returns the output path, or undefined when the conversion failed or was cancelled.
+ * The built-in viewer is opened right away and loads while Chrome renders, so
+ * the PDF appears as soon as it exists. Returns the output path, or undefined
+ * when the conversion failed or was cancelled.
  */
-export async function exportWithProgress(
-  filePath: string,
-  extensionPath: string,
-  overrides?: ConversionOverrides,
-  saveAs?: string
-): Promise<string | undefined> {
-  const config = getConfig(filePath);
-  const fileName = path.basename(filePath);
+export async function exportWithProgress(job: ExportJob): Promise<string | undefined> {
+  const config = getConfig(job.source);
+  const viewer = config.get<string>('viewer', 'internal');
+  const autoOpen = config.get<boolean>('openAfterConversion', true);
+  const isNew = !fs.existsSync(job.pdfPath);
+  let earlyOpen: Promise<boolean> | undefined;
 
   try {
     const startTime = Date.now();
     const { pdfPath, warnings } = await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
-        title: `Converting ${fileName} to PDF...`,
+        title: `Converting ${job.label} to PDF...`,
         cancellable: true,
       },
-      (_progress, token) => renderFileToPdf(filePath, extensionPath, overrides, saveAs, token)
+      (_progress, token) => {
+        const running = runJob(job, token);
+        // After runJob has announced the PDF, so the viewer waits for it.
+        if (autoOpen && viewer === 'internal') {
+          earlyOpen = Promise.resolve(openPdf(job.pdfPath, viewer)).then(() => true, () => false);
+        }
+        return running;
+      }
     );
     const duration = Date.now() - startTime;
-    log(`Converted ${filePath} → ${pdfPath} in ${duration}ms`);
-    reportWarnings(filePath, warnings);
+    reportWarnings(job.label, warnings);
 
-    const viewer = config.get<string>('viewer', 'internal');
-    const autoOpen = config.get<boolean>('openAfterConversion', true);
-    if (autoOpen) {
+    if (autoOpen && !(await earlyOpen)) {
       await openPdf(pdfPath, viewer);
     }
 
     const actions = autoOpen ? ['Reveal in Folder'] : ['Open PDF', 'Reveal in Folder'];
     vscode.window
-      .showInformationMessage(`✅ ${path.basename(pdfPath)} created in ${duration}ms`, ...actions)
+      .showInformationMessage(`${path.basename(pdfPath)} created in ${(duration / 1000).toFixed(1)} s`, ...actions)
       .then(async (action) => {
         if (action === 'Open PDF') {
           await openPdf(pdfPath, viewer);
@@ -348,12 +450,15 @@ export async function exportWithProgress(
 
     return pdfPath;
   } catch (error) {
+    // Nothing was written: do not leave a viewer open on a file that does not exist.
+    if (await earlyOpen && isNew) { await closeViewer(job.pdfPath); }
+
     if (error instanceof ConversionCancelled) {
-      log(`Cancelled conversion of ${filePath}`);
+      log(`Cancelled conversion of ${job.source}`);
       return undefined;
     }
     const message = error instanceof Error ? error.message : String(error);
-    log(`Failed to convert ${filePath}: ${message}`);
+    log(`Failed to convert ${job.source}: ${message}`);
     console.error('MD to PDF conversion error:', error);
 
     if (error instanceof PdfLockedError) {
@@ -362,14 +467,8 @@ export async function exportWithProgress(
         'Save As…'
       );
       if (action === 'Save As…') {
-        const target = await vscode.window.showSaveDialog({
-          defaultUri: vscode.Uri.file(error.pdfPath.replace(/\.pdf$/i, '-1.pdf')),
-          filters: { PDF: ['pdf'] },
-          saveLabel: 'Export PDF',
-        });
-        if (target) {
-          return exportWithProgress(filePath, extensionPath, overrides, target.fsPath);
-        }
+        const target = await askForPdfPath(error.pdfPath.replace(/\.pdf$/i, '-1.pdf'));
+        if (target) { return exportWithProgress(job.saveTo(target)); }
       }
       return undefined;
     }
@@ -379,6 +478,17 @@ export async function exportWithProgress(
     }, console.error);
     return undefined;
   }
+}
+
+/** Save dialog for a PDF; undefined when dismissed. */
+export async function askForPdfPath(defaultPath: string, title?: string): Promise<string | undefined> {
+  const target = await vscode.window.showSaveDialog({
+    defaultUri: vscode.Uri.file(defaultPath),
+    filters: { PDF: ['pdf'] },
+    saveLabel: 'Export PDF',
+    title,
+  });
+  return target?.fsPath;
 }
 
 /** Open a generated PDF in the internal viewer or the system default app. */

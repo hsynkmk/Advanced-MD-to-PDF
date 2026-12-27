@@ -32,6 +32,8 @@ let warnedMissingPath = '';
 /** Close the shared browser after this long without any conversion. */
 const IDLE_CLOSE_MS = 5 * 60 * 1000;
 let activePages = 0;
+/** Open previews: an export is likely, so the browser is kept ready. */
+let holds = 0;
 let idleTimer: NodeJS.Timeout | undefined;
 
 export interface BrowserConfig {
@@ -278,11 +280,33 @@ function scheduleIdleClose(): void {
   if (idleTimer) { clearTimeout(idleTimer); }
   idleTimer = setTimeout(() => {
     idleTimer = undefined;
-    if (activePages === 0) {
+    if (activePages === 0 && holds === 0) {
       closeBrowser().catch(console.error);
     }
   }, IDLE_CLOSE_MS);
   idleTimer.unref?.();
+}
+
+/**
+ * Start the browser in the background so the export that is about to happen does
+ * not wait for it. Never downloads anything; failures surface in the export itself.
+ */
+export function warmBrowser(): void {
+  if (activePages === 0 && holds === 0) { scheduleIdleClose(); }
+  if (findChrome()) { getBrowser().catch(() => undefined); }
+}
+
+/** Keep the browser running until the returned function is called. */
+export function holdBrowser(): () => void {
+  holds++;
+  warmBrowser();
+  let released = false;
+  return () => {
+    if (released) { return; }
+    released = true;
+    holds--;
+    if (holds === 0 && activePages === 0) { scheduleIdleClose(); }
+  };
 }
 
 /**
@@ -303,7 +327,7 @@ export async function withPage<T>(fn: (page: Page) => Promise<T>): Promise<T> {
     }
   } finally {
     activePages--;
-    if (activePages === 0) { scheduleIdleClose(); }
+    if (activePages === 0 && holds === 0) { scheduleIdleClose(); }
   }
 }
 

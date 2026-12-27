@@ -5,6 +5,44 @@ All notable changes to the "Advanced MD to PDF" extension will be documented in 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.1.html).
 
+## [2.5.0] - 2026-12-27
+
+### Fixed
+
+- **Exported PDFs took over 30 seconds to appear.** The viewer waited for a request that VS Code can't answer for background workers and only gave up after 30 seconds. PDFs now show up as soon as they are ready, and the viewer opens while the export is still running.
+- **Dark blocks in the preview.** Blockquotes, code and keyboard keys took their colours from a dark editor theme. The preview now shows the document's own colours.
+- **Cut-off and squeezed tables.** Columns are sized by their content, and wide tables are wrapped and scaled until they fit. One wide table no longer shrinks the text of the whole document.
+- **Blank gaps and empty pages.** Long quotes start where they are instead of jumping to the next page, and a page break at the end of a full page or of the document no longer adds an empty page.
+- **Tall diagrams and images** are scaled to one page. Before, they were sliced, and diagrams could cover the text after them.
+- **Diagram labels were cut off** in a narrow preview.
+- **Task list checkboxes were half hidden** at the left edge, and normal items in the same list had no bullet.
+- **Documents with lazy-loading images** took 15 seconds longer to export.
+- Links to headings work when the table of contents is turned off.
+
+### Added
+
+- **Merge into One PDF:** combine files or a folder, in the order you choose, with a contents page, continuous page numbers and working links between the files.
+- **Scroll sync** between the editor and the preview, in both directions. Double-click in the preview to jump to a line. (`md-to-pdf.preview.scrollSync`)
+- **Exact pages** in the preview shows the finished PDF. The fast view marks where pages will probably break.
+- **PDF bookmarks** from headings, with a bookmarks panel in the viewer. (`md-to-pdf.bookmarks`)
+- **Cover page** from the front matter. (`md-to-pdf.coverPage`, or `cover: true` in a document)
+- **Export on save.** (`md-to-pdf.exportOnSave`)
+- **Two themes:** Modern Report and Compact.
+- **User guide** in [docs/GUIDE.md](docs/GUIDE.md).
+- Missing images are reported, broken diagrams show their error in the preview, and the log lists how long each step took.
+
+### Changed
+
+- The browser starts when you open the preview or begin an export, and stays ready while a preview is open.
+- Converting several files renders up to three at a time.
+- With `codeBlocks.wordWrap` off, long code lines are scaled to fit instead of being cut off.
+
+## [2.4.0] - 2026-10-29
+
+### Fixed
+
+- **PDF viewer:** the PDF data could reach the viewer in a form it could not read.
+
 ## [2.3.0] - 2026-10-29
 
 ### Security

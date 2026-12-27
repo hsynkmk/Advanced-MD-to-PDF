@@ -1,9 +1,12 @@
 ---
 title: Advanced MD to PDF — Feature Showcase
+subtitle: Every feature in one document
 author: hsynkmk
+date: today
 # Per-document PDF options (override settings; the preview toolbar overrides these)
 pdf:
   format: A4
+  cover: true
   margins:
     top: 18mm
     bottom: 18mm
@@ -12,7 +15,8 @@ pdf:
 # Feature Showcase
 
 This document exercises every feature the extension supports. Export it to PDF
-(or open the live preview) to see them all at once.
+(or open the live preview) to see them all at once. The cover page comes from the
+front matter at the top of the file.
 
 [[toc]]
 
@@ -100,7 +104,8 @@ RUN npm ci && npm run build
 | Math | `md-to-pdf.math.enabled` | `true` |
 | Mermaid | `md-to-pdf.mermaid.enabled` | `true` |
 
-A wide table (wraps or shrinks per `md-to-pdf.tables.wide`):
+Tables always fit the page. This one is wide, so long strings wrap
+(or the text shrinks first, see `md-to-pdf.tables.wide`):
 
 | Identifier | Description | URL | Hash | Status | Notes |
 |------------|-------------|-----|------|--------|-------|
@@ -196,6 +201,12 @@ pie title Output formats
 ## Horizontal rule
 
 ---
+
+## Links and bookmarks
+
+Every heading becomes a bookmark in the PDF. Links to other Markdown files, such as the
+[layout stress test](layout-stress.md), jump inside the document when both files are
+combined with **Merge into One PDF**.
 
 ## Page breaks
 

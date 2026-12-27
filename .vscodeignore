@@ -17,6 +17,7 @@ tsconfig.json
 # (vsce points the README's relative image links at GitHub, so they need not ship)
 *.pdf
 examples/**
+docs/**
 images/**
 
 # Build artifacts. vsce treats "!" patterns as always-include, so none may cover

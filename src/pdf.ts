@@ -32,6 +32,21 @@ export interface PdfOptions {
   header: HeaderFooterConfig;
   footer: HeaderFooterConfig;
   mermaidTheme: string;
+  /** Which way wide tables are fitted first: wrapping long strings or shrinking the font. */
+  tables?: 'wrap' | 'shrink';
+  /**
+   * Add PDF bookmarks and accessibility tags (default true). Chrome needs the tags for
+   * bookmarks; on very long documents they make exports slower and files larger.
+   */
+  bookmarks?: boolean;
+}
+
+export interface PdfResult {
+  data: Uint8Array;
+  /** Non-fatal problems (failed diagrams, missing images). */
+  warnings: string[];
+  /** Milliseconds spent per step, for the log. */
+  timings: Record<string, number>;
 }
 
 /** Minimal cancellation token (structurally compatible with vscode.CancellationToken). */
@@ -88,7 +103,7 @@ function buildHeaderFooterTemplate(template: string, filePath: string, margins: 
 // ============================================
 
 /** Cap on how long to wait for slow remote images/fonts before printing anyway. */
-const ASSET_WAIT_MS = 15000;
+const ASSET_WAIT_MS = 8000;
 
 /** Render every Mermaid diagram individually so one bad diagram does not hide the others. */
 async function renderMermaid(page: Page, extensionPath: string, theme: string): Promise<string[]> {
@@ -100,17 +115,20 @@ async function renderMermaid(page: Page, extensionPath: string, theme: string): 
   const script = `(async () => {
     const mod = await import(${JSON.stringify(mermaidUrl)});
     const mermaid = mod.default || mod;
-    mermaid.initialize({ startOnLoad: false, theme: ${JSON.stringify(theme)}, securityLevel: 'strict' });
+    mermaid.initialize({ startOnLoad: false, theme: ${JSON.stringify(theme)}, securityLevel: 'strict', suppressErrorRendering: true });
     const failures = [];
     const nodes = Array.from(document.querySelectorAll('pre.mermaid'));
     for (let i = 0; i < nodes.length; i++) {
       try {
         await mermaid.run({ nodes: [nodes[i]] });
       } catch (e) {
+        nodes[i].classList.add('mermaid-error');
         const first = (nodes[i].textContent || '').trim().split(String.fromCharCode(10))[0].slice(0, 60);
         failures.push('diagram ' + (i + 1) + ' (' + first + '): ' + (e && e.message ? e.message : e));
       }
     }
+    // Mermaid leaves helper elements behind the content, which can add an empty page.
+    document.querySelectorAll('body > .mermaidTooltip').forEach((el) => el.remove());
     return failures;
   })()`;
   try {
@@ -120,10 +138,16 @@ async function renderMermaid(page: Page, extensionPath: string, theme: string): 
   }
 }
 
-/** Wait (bounded) for fonts and images so the PDF never captures half-loaded assets. */
-async function waitForAssets(page: Page): Promise<void> {
-  await page.evaluate(async (capMs: number) => {
-    const images = Array.from(document.images).map((img) =>
+/**
+ * Wait (bounded) for fonts and images so the PDF never captures half-loaded assets.
+ * Returns a description of each image that is missing from the PDF.
+ */
+async function waitForAssets(page: Page): Promise<string[]> {
+  return page.evaluate(async (capMs: number) => {
+    const all = Array.from(document.images);
+    // Chrome never loads off-screen lazy images here, so waiting for them would always time out.
+    all.forEach((img) => { img.loading = 'eager'; });
+    const images = all.map((img) =>
       img.complete ? Promise.resolve() : new Promise<void>((resolve) => {
         img.addEventListener('load', () => resolve(), { once: true });
         img.addEventListener('error', () => resolve(), { once: true });
@@ -133,23 +157,25 @@ async function waitForAssets(page: Page): Promise<void> {
       Promise.all([document.fonts.ready, ...images]),
       new Promise((resolve) => setTimeout(resolve, capMs)),
     ]);
+    return all
+      .filter((img) => img.getAttribute('src') && (!img.complete || !img.naturalWidth))
+      // An SVG without dimensions reports no natural width although it is drawn.
+      .filter((img) => !/\.svg([?#]|$)|^data:image\/svg/i.test(img.src) || !img.complete)
+      .map((img) => `image ${img.complete ? 'not found' : 'did not load in time'}: ${img.src.slice(0, 150)}`);
   }, ASSET_WAIT_MS);
 }
 
-/** Shrink display equations wider than the page so they are not cut off. */
-async function fitWideMath(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    document.querySelectorAll<HTMLElement>('.katex-display').forEach((el) => {
-      const inner = el.firstElementChild as HTMLElement | null;
-      if (inner && inner.scrollWidth > el.clientWidth + 1) {
-        el.style.zoom = String(el.clientWidth / inner.scrollWidth);
-      }
-    });
-  });
+/** Fit wide and tall content to the page (shared with the live preview). */
+async function fitToPage(page: Page, extensionPath: string, pageHeight: number, tables: string): Promise<void> {
+  const url = pathToFileURL(path.join(extensionPath, 'out', 'webview', 'fit.mjs')).href;
+  await page.evaluate(`(async () => {
+    const { fitContent } = await import(${JSON.stringify(url)});
+    fitContent(document.body, ${JSON.stringify({ pageHeight, tables })});
+  })()`);
 }
 
 /** Write bytes via a temp file + rename so viewers never see a half-written PDF. */
-function writeFileAtomic(target: string, data: Uint8Array): void {
+export function writeFileAtomic(target: string, data: Uint8Array): void {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.${Date.now()}.tmp`);
   try {
@@ -173,50 +199,66 @@ function writeFileAtomic(target: string, data: Uint8Array): void {
 }
 
 /**
- * Render an HTML string to a PDF file via headless Chrome.
+ * Render an HTML string to PDF bytes via headless Chrome.
  * The HTML is written to a temporary file and loaded over file:// so that
  * mermaid's ES-module imports (and local images/media) resolve correctly.
  */
-export async function convertHtmlToPdf(
+export async function renderHtmlToPdf(
   htmlContent: string,
-  outputPath: string,
   sourcePath: string,
   hasMermaid: boolean,
   extensionPath: string,
   opts: PdfOptions,
   token?: CancellationLike
-): Promise<string[]> {
+): Promise<PdfResult> {
   const tmpHtml = path.join(os.tmpdir(), `md-to-pdf-${Date.now()}-${Math.random().toString(36).slice(2)}.html`);
   fs.writeFileSync(tmpHtml, htmlContent, 'utf-8');
 
+  const timings: Record<string, number> = {};
+  let last = Date.now();
+  const step = (name: string) => {
+    const now = Date.now();
+    timings[name] = now - last;
+    last = now;
+  };
+
   try {
     return await withPage(async (page) => {
+      step('browser');
       const cancelSub = token?.onCancellationRequested(() => { page.close().catch(() => undefined); });
       const checkCancelled = () => {
         if (token?.isCancellationRequested) { throw new ConversionCancelled(); }
       };
 
       try {
+        checkCancelled();
         // Apply the configured timeout to ALL operations (navigation, evaluate, and
         // crucially page.pdf), not just navigation. 0 disables the limit.
         page.setDefaultTimeout(opts.timeout);
         page.setDefaultNavigationTimeout(opts.timeout);
 
-        // Lay the document out at the printable width so Mermaid, math fitting
-        // and anything width-dependent are measured as they will be printed.
+        // Lay the document out at the printable width so Mermaid, fitting and
+        // anything width-dependent are measured as they will be printed.
         const geometry = pageGeometry(opts.format, opts.landscape, opts.margins, opts.scale);
-        await page.setViewport({ width: Math.round(geometry.contentWidth), height: 1000 });
+        await page.setViewport({ width: Math.floor(geometry.contentWidth), height: 1000 });
         await page.emulateMediaType('print');
 
         await page.goto(pathToFileURL(tmpHtml).href, { waitUntil: 'domcontentloaded', timeout: opts.timeout });
+        await page.evaluate((px: number) => {
+          document.documentElement.style.setProperty('--page-height', `${px}px`);
+        }, geometry.contentHeight);
         checkCancelled();
+        step('load');
 
         const warnings = hasMermaid ? await renderMermaid(page, extensionPath, opts.mermaidTheme) : [];
         checkCancelled();
+        if (hasMermaid) { step('diagrams'); }
 
-        await waitForAssets(page);
-        await fitWideMath(page);
+        warnings.push(...await waitForAssets(page));
+        step('images and fonts');
+        await fitToPage(page, extensionPath, geometry.contentHeight, opts.tables ?? 'wrap');
         checkCancelled();
+        step('layout');
 
         const headerEnabled = !!opts.header?.enabled;
         const footerEnabled = !!opts.footer?.enabled;
@@ -227,7 +269,8 @@ export async function convertHtmlToPdf(
           ? buildHeaderFooterTemplate(opts.footer.template || '{pageNumber} / {totalPages}', sourcePath, opts.margins)
           : '<span></span>';
 
-        const pdf = await page.pdf({
+        const bookmarks = opts.bookmarks !== false;
+        const data = await page.pdf({
           format: opts.format,
           landscape: opts.landscape,
           scale: opts.scale,
@@ -238,11 +281,13 @@ export async function convertHtmlToPdf(
           footerTemplate,
           preferCSSPageSize: false,
           timeout: opts.timeout,
+          tagged: bookmarks,
+          outline: bookmarks,
         });
         checkCancelled();
+        step('print');
 
-        writeFileAtomic(outputPath, pdf);
-        return warnings;
+        return { data, warnings, timings };
       } catch (err) {
         if (token?.isCancellationRequested) { throw new ConversionCancelled(); }
         throw err;
@@ -253,4 +298,19 @@ export async function convertHtmlToPdf(
   } finally {
     try { fs.unlinkSync(tmpHtml); } catch { /* best effort */ }
   }
+}
+
+/** Render an HTML string to a PDF file. */
+export async function convertHtmlToPdf(
+  htmlContent: string,
+  outputPath: string,
+  sourcePath: string,
+  hasMermaid: boolean,
+  extensionPath: string,
+  opts: PdfOptions,
+  token?: CancellationLike
+): Promise<PdfResult> {
+  const result = await renderHtmlToPdf(htmlContent, sourcePath, hasMermaid, extensionPath, opts, token);
+  writeFileAtomic(outputPath, result.data);
+  return result;
 }

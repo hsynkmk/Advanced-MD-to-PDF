@@ -1,0 +1,12 @@
+/* pdf.js sizes text layers with these variables (normally set by its own viewer). */
+.page-wrap {
+  position: relative; background: white; box-shadow: 0 4px 10px rgba(0,0,0,0.4);
+  --scale-factor: 1; --user-unit: 1;
+  --total-scale-factor: calc(var(--scale-factor) * var(--user-unit));
+  --scale-round-x: 1px; --scale-round-y: 1px;
+}
+.page-wrap canvas { display: block; }
+.link-layer { position: absolute; inset: 0; z-index: 3; pointer-events: none; }
+.link-layer a { position: absolute; display: block; pointer-events: auto; cursor: pointer; }
+.link-layer a:hover { background: rgba(255, 213, 0, 0.18); outline: 1px solid rgba(255, 180, 0, 0.5); }
+.pdf-pages { display: flex; flex-direction: column; align-items: center; gap: 18px; }

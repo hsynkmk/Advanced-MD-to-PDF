@@ -55,6 +55,9 @@ import matlab from 'highlight.js/lib/languages/matlab';
 import fortran from 'highlight.js/lib/languages/fortran';
 
 import { getStyles } from './styles';
+import { ThemeName, THEMES } from './themes';
+
+export { ThemeName, THEMES };
 
 // Register languages
 hljs.registerLanguage('javascript', javascript);
@@ -113,10 +116,7 @@ export interface FontOptions {
   size?: string;
 }
 
-export type ThemeName = 'github-light' | 'github-dark' | 'academic';
 export type WideTableMode = 'wrap' | 'shrink';
-
-export const THEMES: readonly ThemeName[] = ['github-light', 'github-dark', 'academic'];
 
 /**
  * How bundled assets (KaTeX fonts, local images that are not embedded) are
@@ -162,6 +162,24 @@ export interface RenderOptions {
    * which keeps live re-renders cheap.
    */
   canServe?: (absPath: string) => boolean;
+  /** Tag blocks with `data-line` (0-based source line) so the preview can follow the editor. */
+  sourceLines?: boolean;
+  /** Put a title page, built from the front matter, before the content. */
+  cover?: boolean;
+  /** Merged documents: prefix for this file's ids, so files cannot collide. */
+  idPrefix?: string;
+  /** Merged documents: id prefix of each merged file by `fileKey(path)`, to turn links between files into internal links. */
+  linkTargets?: Map<string, string>;
+}
+
+export interface Heading {
+  /** 0-based source line. */
+  line: number;
+  level: number;
+  /** Visible text. */
+  text: string;
+  /** Anchor id in the output. */
+  id: string;
 }
 
 export interface RenderResult {
@@ -170,6 +188,7 @@ export interface RenderResult {
   hasMermaid: boolean;
   /** Document title: front-matter `title:` when present, otherwise the caller-supplied fallback. */
   title: string;
+  headings: Heading[];
 }
 
 export interface RenderBodyResult {
@@ -179,6 +198,8 @@ export interface RenderBodyResult {
   styles: string;
   /** Whether the content contains mermaid diagrams needing client-side rendering. */
   hasMermaid: boolean;
+  /** Markdown headings in document order. */
+  headings: Heading[];
 }
 
 // ============================================
@@ -305,12 +326,12 @@ export function buildParser(opts: RenderOptions): MarkdownIt {
     md.use(unwrap(require('markdown-it-front-matter')), () => { /* ignore */ });
   } catch (__) { /* optional */ }
 
-  // Heading anchors + table of contents (enables working internal links).
+  // Heading anchors keep internal links working even without a table of contents.
+  md.use(unwrap(require('markdown-it-anchor')), {
+    slugify: githubSlugify,
+    permalink: false,
+  });
   if (opts.toc) {
-    md.use(unwrap(require('markdown-it-anchor')), {
-      slugify: githubSlugify,
-      permalink: false,
-    });
     md.use(unwrap(require('markdown-it-table-of-contents')), {
       includeLevel: opts.tocLevels?.length ? opts.tocLevels : [1, 2, 3],
       slugify: githubSlugify,
@@ -346,6 +367,7 @@ export function buildParser(opts: RenderOptions): MarkdownIt {
 
   addTaskListPlugin(md);
   addPageBreakPlugin(md);
+  if (opts.sourceLines) { addSourceLinePlugin(md); }
 
   if (opts.linkRenderUrls) {
     addPrintUrlPlugin(md);
@@ -376,14 +398,33 @@ function addTaskListPlugin(md: MarkdownIt): void {
       if (marker) {
         first.content = first.content.slice(marker[0].length);
         const checked = marker[1] !== ' ';
-        return checked
-          ? '<li class="task-list-item task-list-item-checked"><input type="checkbox" checked disabled> '
-          : '<li class="task-list-item"><input type="checkbox" disabled> ';
+        tokens[idx].attrJoin('class', checked ? 'task-list-item task-list-item-checked' : 'task-list-item');
+        return `<li${self.renderAttrs(tokens[idx])}><input type="checkbox"${checked ? ' checked' : ''} disabled> `;
       }
     }
 
     return originalRule(tokens, idx, options, env, self);
   };
+}
+
+/** Add `data-line` to every rendered block that knows its source position. */
+function addSourceLinePlugin(md: MarkdownIt): void {
+  md.core.ruler.push('source_lines', (state: any) => {
+    for (const token of state.tokens) {
+      if (token.map && token.type.endsWith('_open')) {
+        token.attrSet('data-line', String(token.map[0]));
+      }
+    }
+  });
+  // Highlighted code is returned as ready-made HTML, without the token's attributes.
+  for (const rule of ['fence', 'code_block'] as const) {
+    const render = md.renderer.rules[rule]!;
+    md.renderer.rules[rule] = (tokens: any[], idx: number, options: any, env: any, self: any) => {
+      const html = render(tokens, idx, options, env, self);
+      const line = tokens[idx].map?.[0];
+      return line === undefined ? html : html.replace(/^<pre\b/, `<pre data-line="${line}"`);
+    };
+  }
 }
 
 const PAGE_BREAK_HTML = '<div class="page-break"></div>\n';
@@ -469,7 +510,7 @@ const MIME_BY_EXT: Record<string, string> = {
   '.avif': 'image/avif',
 };
 
-function escapeHtml(text: string): string {
+export function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -590,6 +631,84 @@ export function processLocalResources(html: string, opts: RenderOptions): string
   });
 }
 
+/** Identity of a file for `linkTargets` (paths are case-insensitive on Windows). */
+export function fileKey(absPath: string): string {
+  const normalized = path.normalize(absPath);
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+/** Apply `fn` to one attribute of a start tag (value unescaped in, escaped out). */
+function mapAttribute(tag: string, attr: string, fn: (value: string) => string | undefined): string {
+  const re = new RegExp(`(\\s${attr}\\s*=\\s*)(?:"([^"]*)"|'([^']*)')`, 'i');
+  return tag.replace(re, (match: string, prefix: string, dq?: string, sq?: string) => {
+    const value = fn(unescapeHtml(dq ?? sq ?? ''));
+    return value === undefined ? match : `${prefix}"${escapeHtml(value)}"`;
+  });
+}
+
+/**
+ * Give one file of a merged document its own id namespace: ids and `#fragment`
+ * links get the prefix, and links to other merged files point inside the PDF.
+ */
+function namespaceIds(html: string, opts: RenderOptions): string {
+  const prefix = opts.idPrefix!;
+  return html.replace(/<([a-z][a-z0-9]*)\b[^>]*>/gi, (tag: string, tagName: string) => {
+    let out = mapAttribute(tag, 'id', (id) => prefix + id);
+    if (tagName.toLowerCase() !== 'a') { return out; }
+    out = mapAttribute(out, 'name', (name) => prefix + name);
+    return mapAttribute(out, 'href', (href) => {
+      if (href.startsWith('#')) { return `#${prefix}${href.slice(1)}`; }
+      const ref = resolveLocalRef(href, opts.basePath, opts.rootPath);
+      const target = ref && opts.linkTargets?.get(fileKey(ref.absPath));
+      if (!ref || !target) { return undefined; }
+      const hash = ref.suffix.indexOf('#');
+      return `#${target}${hash >= 0 ? ref.suffix.slice(hash + 1) : ''}`;
+    });
+  });
+}
+
+/** Visible text of an inline token. */
+function inlineText(token: any): string {
+  return (token?.children ?? [])
+    .map((t: any) => (t.type === 'softbreak' || t.type === 'hardbreak' ? ' '
+      : ['text', 'code_inline', 'emoji', 'math_inline'].includes(t.type) ? t.content : ''))
+    .join('')
+    .trim();
+}
+
+function collectHeadings(tokens: any[], idPrefix = ''): Heading[] {
+  const out: Heading[] = [];
+  tokens.forEach((token, i) => {
+    if (token.type !== 'heading_open') { return; }
+    out.push({
+      line: token.map?.[0] ?? 0,
+      level: Number(token.tag.slice(1)),
+      text: inlineText(tokens[i + 1]),
+      id: idPrefix + (token.attrGet('id') ?? ''),
+    });
+  });
+  return out;
+}
+
+/** Title page from `title`, `subtitle`, `author` and `date` front matter. */
+export function buildCover(fields: FrontMatter, fallbackTitle: string): string {
+  const text = (key: string): string => {
+    const v = fields[key];
+    return typeof v === 'string' || typeof v === 'number' ? String(v).trim() : '';
+  };
+  const line = (cls: string, value: string) => (value ? `<div class="${cls}">${escapeHtml(value)}</div>` : '');
+  const date = /^today$/i.test(text('date'))
+    ? new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })
+    : text('date');
+  return '<section class="cover">' +
+    line('cover-title', text('title') || fallbackTitle) +
+    line('cover-subtitle', text('subtitle')) +
+    '<div class="cover-rule"></div>' +
+    line('cover-author', text('author')) +
+    line('cover-date', date) +
+    '</section>\n';
+}
+
 /** Add `open` to every <details> start tag that does not already have it. */
 function openAllDetails(html: string): string {
   return html.replace(/<details\b([^>]*)>/gi, (match: string, attrs: string) =>
@@ -608,21 +727,32 @@ function openAllDetails(html: string): string {
  */
 export function renderMarkdownBody(
   markdownContent: string,
-  opts: RenderOptions
+  opts: RenderOptions,
+  fallbackTitle = ''
 ): RenderBodyResult {
   const md = buildParser(opts);
   // A UTF-8 BOM (common from Windows editors) would stop front matter being recognised.
-  let content = md.render(markdownContent.replace(/^\uFEFF/, ''));
+  const source = markdownContent.replace(/^\uFEFF/, '');
+  const env = {};
+  const tokens = md.parse(source, env);
+  const headings = collectHeadings(tokens, opts.idPrefix);
+  let content = md.renderer.render(tokens, (md as any).options, env);
 
+  if (opts.idPrefix) {
+    content = namespaceIds(content, opts);
+  }
   content = processLocalResources(content, opts);
   if (opts.expandDetails) {
     content = openAllDetails(content);
   }
+  if (opts.cover) {
+    content = buildCover(extractFrontMatter(source), fallbackTitle) + content;
+  }
 
-  const hasMermaid = opts.mermaid && /class="mermaid"/.test(content);
+  const hasMermaid = opts.mermaid && /<pre[^>]*class="mermaid"/.test(content);
   const styles = getStyles(opts);
 
-  return { content, styles, hasMermaid };
+  return { content, styles, hasMermaid, headings };
 }
 
 /**
@@ -640,9 +770,25 @@ export function renderMarkdownToHtml(
   opts: RenderOptions,
   scriptSrc?: string
 ): RenderResult {
-  const { content, styles, hasMermaid } = renderMarkdownBody(markdownContent, opts);
   // The <title> also feeds Chrome's {title} header/footer token.
   const title = extractFrontMatterTitle(markdownContent) ?? fallbackTitle;
+  const body = renderMarkdownBody(markdownContent, opts, fallbackTitle);
+  return {
+    html: wrapHtmlDocument(body.content, body.styles, title, opts.theme, scriptSrc),
+    hasMermaid: body.hasMermaid,
+    title,
+    headings: body.headings,
+  };
+}
+
+/** Wrap rendered content in a standalone document with the script-blocking CSP. */
+export function wrapHtmlDocument(
+  content: string,
+  styles: string,
+  title: string,
+  theme: ThemeName,
+  scriptSrc?: string
+): string {
 
   const csp = [
     "default-src 'none'",
@@ -657,7 +803,7 @@ export function renderMarkdownToHtml(
     "form-action 'none'",
   ].join('; ');
 
-  const html = `<!DOCTYPE html>
+  return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -666,10 +812,8 @@ export function renderMarkdownToHtml(
   <title>${escapeHtml(title)}</title>
   <style>${styles}</style>
 </head>
-<body class="markdown-body theme-${opts.theme}">
+<body class="markdown-body theme-${theme}">
   ${content}
 </body>
 </html>`;
-
-  return { html, hasMermaid, title };
 }

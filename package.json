@@ -1,8 +1,8 @@
 {
   "name": "Advanced-MD-to-PDF",
   "displayName": "Advanced MD to PDF",
-  "description": "Convert Markdown to PDF instantly. Mermaid diagrams, KaTeX math, GitHub alerts, collapsible <details>, themes, syntax highlighting, and smart overflow handling.",
-  "version": "2.3.0",
+  "description": "Convert Markdown to PDF with a live, scroll-synced preview. Merge files into one PDF, bookmarks, Mermaid diagrams, KaTeX math, GitHub alerts, themes, cover pages, and tables that always fit.",
+  "version": "2.5.0",
   "publisher": "hsynkmk",
   "icon": "icon.png",
   "author": {
@@ -37,7 +37,10 @@
     "math",
     "diagrams",
     "github alerts",
-    "admonitions"
+    "admonitions",
+    "merge",
+    "preview",
+    "bookmarks"
   ],
   "galleryBanner": {
     "color": "#1e1e1e",
@@ -85,6 +88,11 @@
       {
         "command": "md-to-pdf.convertFolder",
         "title": "Convert All Markdown in Folder",
+        "category": "Advanced MD to PDF"
+      },
+      {
+        "command": "md-to-pdf.merge",
+        "title": "Merge into One PDF…",
         "category": "Advanced MD to PDF"
       }
     ],
@@ -139,6 +147,11 @@
           "group": "1_modification"
         },
         {
+          "when": "listMultiSelection && resourceExtname == .md || listMultiSelection && resourceExtname == .markdown || explorerResourceIsFolder",
+          "command": "md-to-pdf.merge",
+          "group": "1_modification"
+        },
+        {
           "when": "explorerResourceIsFolder",
           "command": "md-to-pdf.convertFolder",
           "group": "1_modification"
@@ -166,6 +179,11 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically open the PDF after conversion"
+        },
+        "md-to-pdf.exportOnSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "Rebuild the PDF every time you save the Markdown file. Runs quietly and always overwrites the previous PDF."
         },
         "md-to-pdf.askOptionsOnConvert": {
           "type": "boolean",
@@ -266,20 +284,34 @@
           ],
           "description": "Viewer to use when opening the generated PDF"
         },
+        "md-to-pdf.preview.scrollSync": {
+          "type": "boolean",
+          "default": true,
+          "description": "Scroll the live preview and the Markdown editor together"
+        },
         "md-to-pdf.theme": {
           "type": "string",
           "default": "github-light",
           "enum": [
             "github-light",
             "github-dark",
-            "academic"
+            "academic",
+            "modern-report",
+            "compact"
           ],
           "enumDescriptions": [
             "GitHub light theme (default)",
             "GitHub dark theme",
-            "Clean serif theme for papers and reports"
+            "Clean serif theme for papers and reports",
+            "Navy headings and strong table headers, for business reports",
+            "Small type and tight spacing, to fit more on each page"
           ],
           "description": "Built-in styling theme for the PDF"
+        },
+        "md-to-pdf.coverPage": {
+          "type": "boolean",
+          "default": false,
+          "description": "Start the PDF with a title page built from the front matter (title, subtitle, author, date). Can also be set per document with pdf.cover."
         },
         "md-to-pdf.customCss": {
           "type": "string",
@@ -330,7 +362,7 @@
         "md-to-pdf.toc.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable [[toc]] / [TOC] table-of-contents generation and heading anchors"
+          "description": "Enable [[toc]] / [TOC] table-of-contents generation"
         },
         "md-to-pdf.toc.levels": {
           "type": "array",
@@ -345,6 +377,11 @@
             "maximum": 6
           },
           "description": "Heading levels included in the [[toc]] table of contents"
+        },
+        "md-to-pdf.bookmarks": {
+          "type": "boolean",
+          "default": true,
+          "description": "Add bookmarks (from the headings) and accessibility tags to the PDF. Turn off for faster exports and smaller files on very long documents."
         },
         "md-to-pdf.emoji": {
           "type": "boolean",
@@ -376,10 +413,15 @@
           "default": false,
           "description": "When converting a folder, also convert Markdown files in subfolders"
         },
+        "md-to-pdf.merge.contentsPage": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start merged PDFs with a linked contents page"
+        },
         "md-to-pdf.codeBlocks.wordWrap": {
           "type": "boolean",
           "default": true,
-          "description": "Wrap long lines in code blocks instead of clipping them"
+          "description": "Wrap long lines in code blocks. When off, long lines are scaled down to fit instead."
         },
         "md-to-pdf.tables.wide": {
           "type": "string",
@@ -389,10 +431,10 @@
             "shrink"
           ],
           "enumDescriptions": [
-            "Wrap cell content so wide tables fit the page",
-            "Reduce table font size to help wide tables fit"
+            "Break long strings (URLs, hashes) first, then reduce the font size",
+            "Reduce the font size first, then break long strings"
           ],
-          "description": "How to handle tables wider than the page"
+          "description": "How tables wider than the page are made to fit. Either way they never run off the page."
         },
         "md-to-pdf.embedImages": {
           "type": "boolean",
@@ -468,6 +510,7 @@
     "lint": "eslint src --ext ts",
     "pretest": "npm run copy-assets && npm run compile",
     "test": "node --test \"test/**/*.test.mjs\"",
+    "test:vscode": "npm run copy-assets && npm run build && node test/vscode/run.mjs",
     "package": "vsce package --no-dependencies"
   },
   "devDependencies": {

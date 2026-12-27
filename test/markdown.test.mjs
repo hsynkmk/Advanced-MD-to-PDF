@@ -172,7 +172,7 @@ test('standalone HTML has a script-blocking CSP and the front-matter title', () 
 test('styles: @page background per theme, academic justify works in the preview container', () => {
   const dark = md.renderMarkdownBody('x', { ...base, theme: 'github-dark' }).styles;
   assert.match(dark, /@page \{ background: #0d1117; \}/);
-  assert.match(md.renderMarkdownBody('x', base).styles, /^\.theme-academic p \{ text-align: justify; \}/m);
+  assert.match(md.renderMarkdownBody('x', { ...base, theme: 'academic' }).styles, /^\.theme-academic p \{ text-align: justify; \}/m);
 });
 
 test('bundled KaTeX CSS matches the KaTeX version that renders the math', { skip: !fs.existsSync(path.join(root, 'out', 'katex', 'katex.min.css')) }, () => {
@@ -194,4 +194,108 @@ test('page geometry and CSS lengths', () => {
   assert.equal(Math.round(a4.pageWidth), 794);
   assert.equal(Math.round(a4l.pageWidth), 1123);
   assert.ok(page.pageGeometry('A4', false, page.DEFAULT_MARGINS, 0.5).contentWidth > a4.contentWidth * 1.9);
+});
+
+// ---------------------------------------------------------------- 2.5.0
+
+const themes = require(path.join(root, 'out', 'themes.js'));
+const merge = require(path.join(root, 'out', 'merge.js'));
+const { computePageBreaks } = await import(pathToFileURL(path.join(root, 'src', 'webview', 'paginate.mjs')).href);
+const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf-8'));
+
+test('blocks carry their source line for scroll sync, only when asked', () => {
+  const src = '---\ntitle: x\n---\n\n# Head\n\ntext\n\n```js\n1\n```\n\n- [x] task\n\n| a |\n|---|\n| b |\n';
+  const html = render(src, { sourceLines: true });
+  assert.match(html, /<h1[^>]* data-line="4"/);
+  assert.match(html, /<p data-line="6"/);
+  assert.match(html, /<pre data-line="8" class="hljs"/);
+  assert.match(html, /<li data-line="12" class="task-list-item task-list-item-checked"><input/);
+  assert.match(html, /<table data-line="14"/);
+  assert.doesNotMatch(render(src), /data-line/);
+});
+
+test('headings are reported with line, level, text and id', () => {
+  const { headings } = md.renderMarkdownBody('# A `b` **c**\n\ntext\n\n## Two', base);
+  assert.deepEqual(headings, [
+    { line: 0, level: 1, text: 'A b c', id: 'a-b-c' },
+    { line: 4, level: 2, text: 'Two', id: 'two' },
+  ]);
+});
+
+test('internal links work with the table of contents disabled', () => {
+  assert.match(render('# My Head\n\n[x](#my-head)', { toc: false }), /<h1 id="my-head"/);
+});
+
+test('every colour VS Code injects into webviews is overridden by the theme', () => {
+  for (const theme of themes.THEMES) {
+    const { styles } = md.renderMarkdownBody('', { ...base, theme });
+    assert.match(styles, /\nblockquote \{[^}]*background: transparent/, theme);
+    assert.match(styles, /\ncode, tt \{[^}]*color: var\(--color-fg-default\)/, theme);
+  }
+});
+
+test('the settings schema lists exactly the built-in themes', () => {
+  assert.deepEqual(manifest.contributes.configuration.properties['md-to-pdf.theme'].enum, [...themes.THEMES]);
+});
+
+test('cover page is built from front matter and escaped', () => {
+  const html = render('---\ntitle: A <b> & c\nauthor: Me\npdf:\n  cover: true\n---\nBody', { cover: true });
+  assert.match(html, /^<section class="cover"><div class="cover-title">A &lt;b&gt; &amp; c<\/div>/);
+  assert.match(html, /cover-author">Me</);
+  assert.doesNotMatch(html, /cover-subtitle/);
+  assert.equal(overrides.frontMatterOverrides('---\npdf:\n  cover: true\n---\n').cover, true);
+});
+
+test('files are merged in natural order', () => {
+  const files = ['docs/10-faq.md', 'docs/2-setup.md', 'docs/sub/a.md', 'docs/README.md', 'docs/1-intro.md'];
+  assert.deepEqual(files.sort(merge.compareNatural),
+    ['docs/README.md', 'docs/1-intro.md', 'docs/2-setup.md', 'docs/10-faq.md', 'docs/sub/a.md']);
+});
+
+test('merged documents: ids cannot collide and links between files stay inside', () => {
+  const dir = path.join(tmp, 'book');
+  const file = (name) => path.join(dir, name);
+  const { html } = merge.renderMergedHtml(
+    [
+      { filePath: file('one.md'), content: '# One\n\n## Same\n\n[two](two.md#same) [file](./two.md) [self](#same) [out](other.md) note[^1]\n\n[^1]: n1' },
+      { filePath: file('two.md'), content: '# Two\n\n## Same\n\n[back](one.md) note[^1]\n\n[^1]: n2' },
+    ],
+    (filePath) => ({ ...base, basePath: path.dirname(filePath) }),
+    { title: 'Book', contentsPage: true },
+    'file:'
+  );
+  const ids = [...html.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(new Set(ids).size, ids.length, 'ids are unique');
+  assert.match(html, /<a href="#doc2-same">two<\/a>/);
+  assert.match(html, /<a href="#doc2-">file<\/a>/);
+  assert.match(html, /<a href="#doc1-same">self<\/a>/);
+  assert.match(html, /<a href="#doc1-">back<\/a>/);
+  assert.match(html, /<a href="file:[^"]*other\.md">out<\/a>/);
+  for (const [, target] of html.matchAll(/href="#([^"]+)"/g)) {
+    assert.ok(ids.includes(target), `link target exists: ${target}`);
+  }
+});
+
+test('page guides: text splits, solid blocks move with their heading, manual breaks apply', () => {
+  const text = (top, bottom) => ({ kind: 'text', top, bottom, lineHeight: 20 });
+  assert.deepEqual(computePageBreaks([text(0, 100)], 1000), []);
+  assert.deepEqual(computePageBreaks([text(0, 1500)], 1000), [1000]);
+  // One line left over would be an orphan, so three move.
+  assert.deepEqual(computePageBreaks([text(0, 1020)], 1000), [960]);
+  assert.deepEqual(computePageBreaks([
+    text(0, 700), { kind: 'heading', top: 720, bottom: 750 }, { kind: 'solid', top: 760, bottom: 1200 },
+  ], 1000), [720]);
+  assert.deepEqual(computePageBreaks([text(0, 100), { kind: 'break', top: 100, bottom: 100 }, text(120, 200)], 1000), [120]);
+  assert.deepEqual(computePageBreaks([text(0, 100), { kind: 'break', top: 100, bottom: 100 }], 1000), []);
+  assert.deepEqual(computePageBreaks([{ kind: 'solid', top: 0, bottom: 2500 }], 1000), [1000, 2000]);
+});
+
+test('every setting and command is documented in the guide', () => {
+  const guide = fs.readFileSync(path.join(root, 'docs', 'GUIDE.md'), 'utf-8');
+  for (const key of Object.keys(manifest.contributes.configuration.properties)) {
+    assert.ok(guide.includes(`\`${key}\``), `docs/GUIDE.md documents ${key}`);
+  }
+  for (const { title } of manifest.contributes.commands) {
+    assert.ok(guide.includes(title), `docs/GUIDE.md mentions the command "${title}"`);
+  }
 });

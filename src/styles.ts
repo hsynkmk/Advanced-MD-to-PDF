@@ -8,91 +8,8 @@
 import * as path from 'path';
 import * as fs from 'fs';
 import { pathToFileURL } from 'url';
-import type { RenderOptions, ThemeName, FontOptions } from './markdown';
-
-// ============================================
-// Theme variable blocks
-// ============================================
-
-const THEME_VARS: Record<ThemeName, string> = {
-  'github-light': `
-:root {
-  --color-fg-default: #24292f;
-  --color-fg-muted: #57606a;
-  --color-fg-subtle: #6e7781;
-  --color-canvas-default: #ffffff;
-  --color-canvas-subtle: #f6f8fa;
-  --color-border-default: #d0d7de;
-  --color-border-muted: #d8dee4;
-  --color-accent-fg: #0969da;
-  --color-neutral-muted: rgba(175, 184, 193, 0.2);
-  --color-mark-bg: #fff8c5;
-  --color-note: #0969da;
-  --color-tip: #1a7f37;
-  --color-warning: #9a6700;
-  --color-severe: #bc4c00;
-  --color-caution: #d1242f;
-  --color-important: #8250df;
-  --font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
-  --font-family-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
-  --body-font-size: 14px;
-}`,
-  'github-dark': `
-:root {
-  --color-fg-default: #c9d1d9;
-  --color-fg-muted: #8b949e;
-  --color-fg-subtle: #6e7681;
-  --color-canvas-default: #0d1117;
-  --color-canvas-subtle: #161b22;
-  --color-border-default: #30363d;
-  --color-border-muted: #21262d;
-  --color-accent-fg: #58a6ff;
-  --color-neutral-muted: rgba(110, 118, 129, 0.4);
-  --color-mark-bg: rgba(187, 128, 9, 0.25);
-  --color-note: #1f6feb;
-  --color-tip: #238636;
-  --color-warning: #9e6a03;
-  --color-severe: #db6d28;
-  --color-caution: #f85149;
-  --color-important: #8957e5;
-  --font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
-  --font-family-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
-  --body-font-size: 14px;
-}`,
-  'academic': `
-:root {
-  --color-fg-default: #1a1a1a;
-  --color-fg-muted: #555555;
-  --color-fg-subtle: #777777;
-  --color-canvas-default: #ffffff;
-  --color-canvas-subtle: #f4f4f4;
-  --color-border-default: #cccccc;
-  --color-border-muted: #dddddd;
-  --color-accent-fg: #00529b;
-  --color-neutral-muted: rgba(0, 0, 0, 0.06);
-  --color-mark-bg: #fff3b0;
-  --color-note: #00529b;
-  --color-tip: #1a7f37;
-  --color-warning: #9a6700;
-  --color-severe: #bc4c00;
-  --color-caution: #c0392b;
-  --color-important: #6a3d9a;
-  --font-family: Georgia, "Times New Roman", "Liberation Serif", serif;
-  --font-family-mono: "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
-  --body-font-size: 12pt;
-}`,
-};
-
-/**
- * Page (paper) colour per theme. Chrome leaves the page-margin area unpainted
- * unless @page has a background, which printed dark themes with white borders.
- * Custom properties do not reach the @page context, so literal colours are used.
- */
-const PAGE_BACKGROUND: Record<ThemeName, string> = {
-  'github-light': '#ffffff',
-  'github-dark': '#0d1117',
-  'academic': '#ffffff',
-};
+import type { RenderOptions, FontOptions } from './markdown';
+import { themeInfo } from './themes';
 
 // ============================================
 // Base CSS (theme-agnostic, uses the variables above)
@@ -109,6 +26,7 @@ html {
 body {
   font-family: var(--font-family);
   font-size: var(--body-font-size);
+  font-weight: 400;
   line-height: 1.5;
   color: var(--color-fg-default);
   background-color: var(--color-canvas-default);
@@ -118,11 +36,12 @@ body {
   padding: 0;
 }
 
-.theme-academic p { text-align: justify; }
-
 /* Headings */
 h1, h2, h3, h4, h5, h6 {
-  margin-top: 24px;
+  margin-top: 22px;
+  /* Glyphs taller than the line would reach into the previous page when a heading starts
+     a page, and Chrome then writes the bookmark title twice. */
+  padding-top: 0.15em;
   margin-bottom: 16px;
   font-weight: 600;
   line-height: 1.25;
@@ -134,13 +53,14 @@ h3 { font-size: 1.25em; }
 h4 { font-size: 1em; }
 h5 { font-size: 0.875em; }
 h6 { font-size: 0.85em; color: var(--color-fg-muted); }
-h1:first-child, h2:first-child, h3:first-child { margin-top: 0; }
+h1:first-child, h2:first-child, h3:first-child, .page-break + * { margin-top: 0; }
 
 /* Text */
 p { margin-top: 0; margin-bottom: 16px; }
 b, strong { font-weight: 600; }
 a { color: var(--color-accent-fg); text-decoration: none; }
-a:hover { text-decoration: underline; }
+a:hover { color: var(--color-accent-fg); text-decoration: underline; }
+a code, a:hover code { color: inherit; text-decoration: inherit; }
 .print-url { color: var(--color-fg-muted); font-size: 0.85em; word-break: break-all; }
 
 sub, sup { font-size: 75%; line-height: 0; }
@@ -156,7 +76,6 @@ li + li { margin-top: 0.25em; }
 
 .task-list-item { list-style-type: none; margin-left: -1.5em; }
 .task-list-item input[type="checkbox"] { margin-right: 0.5em; vertical-align: middle; }
-ul:has(.task-list-item) { list-style: none; padding-left: 1em; }
 
 /* Definition lists */
 dl { padding: 0; }
@@ -167,6 +86,8 @@ dd { margin-bottom: 8px; margin-left: 0; padding-left: 16px; }
 blockquote {
   margin: 0 0 16px 0;
   padding: 0 1em;
+  /* VS Code gives webview blockquotes a dark background; the preview must not inherit it. */
+  background: transparent;
   color: var(--color-fg-muted);
   border-left: 0.25em solid var(--color-border-default);
 }
@@ -174,7 +95,10 @@ blockquote > :first-child { margin-top: 0; }
 blockquote > :last-child { margin-bottom: 0; }
 
 /* Code */
+/* Colours are explicit because VS Code styles these elements in webviews, using the
+   editor's (often dark) theme. */
 code, tt {
+  color: var(--color-fg-default);
   font-family: var(--font-family-mono);
   font-size: 85%;
   padding: 0.2em 0.4em;
@@ -189,11 +113,13 @@ pre {
   padding: 12px;
   font-size: 12px;
   line-height: 1.45;
+  color: var(--color-fg-default);
   background-color: var(--color-canvas-subtle);
   border-radius: 6px;
 }
 pre code {
   display: block;
+  color: inherit;
   padding: 0;
   margin: 0;
   line-height: inherit;
@@ -262,7 +188,7 @@ details > :last-child { margin-bottom: 0; }
 /* Tables */
 table {
   display: table;
-  width: 100%;
+  width: calc(100% - 1px); /* keeps the right border inside the printable area */
   max-width: 100%;
   border-spacing: 0;
   border-collapse: collapse;
@@ -277,7 +203,11 @@ table tr:nth-child(2n) { background-color: var(--color-canvas-subtle); }
 
 /* Other */
 hr { height: 0.25em; padding: 0; margin: 24px 0; background-color: var(--color-border-default); border: 0; }
-img { max-width: 100%; box-sizing: content-box; background-color: var(--color-canvas-default); }
+/* Nothing may be taller than a page: Chrome slices oversized images and prints oversized
+   diagrams over the text that follows. A little room is left for the heading above.
+   --page-height is set by the PDF export and the preview. */
+img, video { max-width: 100%; max-height: calc(var(--page-height, 960px) * 0.88); }
+img { box-sizing: content-box; background-color: var(--color-canvas-default); }
 kbd {
   display: inline-block;
   padding: 3px 5px;
@@ -292,30 +222,60 @@ kbd {
   box-shadow: inset 0 -1px 0 var(--color-border-default);
 }
 
-/* Footnotes */
+/* Footnotes (the section has its own top border) */
+.footnotes-sep { display: none; }
 .footnotes { font-size: 0.85em; color: var(--color-fg-muted); border-top: 1px solid var(--color-border-muted); margin-top: 32px; }
 .footnotes ol { padding-left: 1.5em; }
 
 /* Manual page breaks: <!-- pagebreak --> or a pagebreak/newpage command line */
-.page-break { break-after: page; page-break-after: always; height: 0; margin: 0; border: 0; }
+/* The negative margin cancels the space below the previous block. Otherwise a break after
+   a full page lands on the next page, and leaves that one blank. */
+.page-break { break-after: page; page-break-after: always; height: 0; margin: -24px 0 0; border: 0; }
+.page-break:first-child, .page-break + .page-break, .cover + .page-break { margin-top: 0; }
+.cover + .page-break { break-after: auto; page-break-after: auto; }
+/* A break before or after all content would only add an empty page. */
+.page-break:first-child, .page-break:last-child { break-after: auto; page-break-after: auto; }
 
 /* Math: keep wide display equations inside the page */
 .katex-display { max-width: 100%; overflow-x: auto; overflow-y: hidden; }
 
 /* Mermaid */
-.mermaid { background: transparent; text-align: center; margin-bottom: 16px; page-break-inside: avoid; }
-.mermaid svg { max-width: 100%; height: auto; }
+.mermaid { background: transparent; text-align: center; margin-bottom: 16px; break-inside: avoid; }
+.mermaid svg { max-width: 100%; height: auto; max-height: calc(var(--page-height, 960px) * 0.88); }
+/* A diagram that failed to render keeps its source, so it can be fixed. */
+.mermaid.mermaid-error { text-align: left; white-space: pre-wrap; background: var(--color-canvas-subtle); border-left: 0.25em solid var(--color-caution); }
+
+/* Cover page */
+.cover {
+  display: flex; flex-direction: column; justify-content: center;
+  min-height: calc(var(--page-height, 960px) - 4px);
+  break-after: page; text-align: center;
+}
+.cover-title { font-size: 2.8em; font-weight: 700; line-height: 1.2; }
+.cover-subtitle { font-size: 1.4em; margin-top: 0.6em; color: var(--color-fg-muted); }
+.cover-rule { width: 96px; height: 3px; margin: 2em auto; background: var(--color-accent-fg); }
+.cover-author { font-size: 1.15em; }
+.cover-date { margin-top: 0.4em; color: var(--color-fg-muted); }
+
+/* Merged documents */
+.merged-doc + .merged-doc, .merged-contents + .merged-doc { break-before: page; }
+.merged-contents ul { list-style: none; padding-left: 0; }
+.merged-contents ul ul { padding-left: 1.5em; }
+.merged-contents > ul > li { margin-top: 0.7em; font-weight: 600; }
+.merged-contents ul ul li { font-weight: 400; }
 
 /* Print / PDF optimization */
 @media print {
   body { max-width: none !important; padding: 0 !important; }
-  pre, blockquote, img, .mermaid, .katex-display { page-break-inside: avoid; }
-  /* Tables may span pages (avoiding breaks inside a long table leaves a big
-     blank gap); keep rows whole and repeat the header on every page. */
-  tr { page-break-inside: avoid; }
+  p, li, blockquote, pre { orphans: 3; widows: 3; }
+  /* Only content that cannot be split is kept whole. Long quotes and code may span
+     pages, since moving them leaves a blank gap; fit.mjs marks short ones to keep. */
+  img, .mermaid, .katex-display, .keep-together { break-inside: avoid; }
+  tr { break-inside: avoid; }
+  tr.tall-row { break-inside: auto; }
   thead { display: table-header-group; }
   .katex-display { overflow: visible; }
-  h1, h2, h3, h4, h5, h6 { page-break-after: avoid; page-break-inside: avoid; }
+  h1, h2, h3, h4, h5, h6, summary, .markdown-alert-title { break-after: avoid; break-inside: avoid; }
 }
 `;
 
@@ -367,30 +327,20 @@ function getOverflowCss(opts: RenderOptions): string {
   let css = `
 /* Break long unbroken strings (URLs, hashes) so they stay within the page. */
 a, code { overflow-wrap: anywhere; }
+/* In tables a breakable token lets the whole column collapse, so fit.mjs decides instead. */
+td a, td code, th a, th code { overflow-wrap: break-word; }
+.fit-break, .fit-break a, .fit-break code { overflow-wrap: anywhere; }
 td, th, li, p, dd, dt { overflow-wrap: break-word; }
 `;
 
   if (opts.codeWrap) {
     css += `
 pre, pre code, pre.hljs code { white-space: pre-wrap !important; overflow-wrap: anywhere; word-break: break-word; }
-pre { page-break-inside: auto; }
 `;
   } else {
     css += `
 pre { overflow: hidden; }
-`;
-  }
-
-  if (opts.tablesWide === 'wrap') {
-    css += `
-table { table-layout: fixed; }
-table th, table td { overflow-wrap: anywhere; word-break: break-word; }
-`;
-  } else {
-    // shrink
-    css += `
-table { font-size: 11px; }
-table th, table td { padding: 4px 8px; }
+pre.fit-wrap code { white-space: pre-wrap; overflow-wrap: anywhere; }
 `;
   }
 
@@ -430,16 +380,17 @@ function getKatexCss(opts: RenderOptions): string {
 // ============================================
 
 export function getStyles(opts: RenderOptions): string {
-  const themeVars = THEME_VARS[opts.theme] || THEME_VARS['github-light'];
-  const hljs = opts.theme === 'github-dark' ? HLJS_DARK : HLJS_LIGHT;
+  const theme = themeInfo(opts.theme);
+  const hljs = theme.colorScheme === 'dark' ? HLJS_DARK : HLJS_LIGHT;
   const katex = opts.math ? getKatexCss(opts) : '';
 
-  const pageBg = PAGE_BACKGROUND[opts.theme] || PAGE_BACKGROUND['github-light'];
-
   return [
-    themeVars,
-    `@page { background: ${pageBg}; }`,
+    theme.vars,
+    // Form controls (task-list checkboxes) follow the document, not the editor.
+    `@page { background: ${theme.pageBackground}; }`,
+    `.markdown-body { color-scheme: ${theme.colorScheme}; }`,
     BASE_CSS,
+    theme.css,
     hljs,
     getOverflowCss(opts),
     getFontCss(opts.fonts),
