@@ -314,7 +314,7 @@ export function buildParser(opts: RenderOptions): MarkdownIt {
           return `<pre class="hljs"><code${langClass}>` +
             hljs.highlight(str, { language, ignoreIllegals: true }).value +
             '</code></pre>';
-        } catch (__) { /* fall through */ }
+        } catch { /* fall through */ }
       }
 
       return `<pre class="hljs"><code${langClass}>` + md.utils.escapeHtml(str) + '</code></pre>';
@@ -324,7 +324,7 @@ export function buildParser(opts: RenderOptions): MarkdownIt {
   // Strip leading YAML front matter so it does not render as stray text/rules.
   try {
     md.use(unwrap(require('markdown-it-front-matter')), () => { /* ignore */ });
-  } catch (__) { /* optional */ }
+  } catch { /* optional */ }
 
   // Heading anchors keep internal links working even without a table of contents.
   md.use(unwrap(require('markdown-it-anchor')), {

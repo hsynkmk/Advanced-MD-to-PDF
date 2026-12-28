@@ -5,6 +5,16 @@ All notable changes to the "Advanced MD to PDF" extension will be documented in 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.1.html).
 
+## [2.6.0] - 2026-12-28
+
+### Security
+
+- Updated the bundled packages to versions with security fixes, including the Markdown parser, Mermaid and the library that controls Chrome.
+
+### Changed
+
+- **VS Code 1.101 or newer is required.** The updated Chrome library does not run on older versions.
+
 ## [2.5.0] - 2026-12-27
 
 ### Fixed

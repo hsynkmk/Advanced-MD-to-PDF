@@ -370,7 +370,7 @@ function getKatexCss(opts: RenderOptions): string {
         ? opts.toAssetUri(fontsDir)
         : pathToFileURL(fontsDir).href;
     return raw.replace(/url\(fonts\//g, `url(${fontsUrl}/`);
-  } catch (__) {
+  } catch {
     return '';
   }
 }
