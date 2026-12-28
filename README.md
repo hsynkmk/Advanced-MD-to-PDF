@@ -77,7 +77,7 @@ If something doesn't work, look at [Troubleshooting](docs/GUIDE.md#troubleshooti
 
 ## 📋 Requirements
 
-- **VS Code** 1.85 or newer
+- **VS Code** 1.101 or newer
 - **Browser:** Chrome, Chromium, Microsoft Edge, or Brave. It's detected automatically, and Chrome is
   downloaded once if none is found.
 
@@ -96,7 +96,7 @@ npm run build         # bundles out/extension.js (press F5 in VS Code to try it)
 After changing styles, export `examples/layout-stress.md`: it collects content that is hard to lay out.
 New settings and commands must be described in [`docs/GUIDE.md`](docs/GUIDE.md); a test checks this.
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes.
+See [CHANGELOG.md](CHANGELOG.md) for release notes and [`docs/RELEASING.md`](docs/RELEASING.md) for how to publish.
 
 ## 📄 License
 

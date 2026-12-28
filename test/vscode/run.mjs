@@ -2,6 +2,7 @@
  * Runs suite.js inside a real VS Code with a throw-away profile:
  *   npm run test:vscode            (uses the installed VS Code)
  *   VSCODE_PATH=... npm run test:vscode
+ *   VSCODE_VERSION=1.101.0 npm run test:vscode   (downloads that version, or "stable")
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -10,7 +11,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const downloaded = process.env.VSCODE_VERSION
+  ? await (await import('@vscode/test-electron')).downloadAndUnzipVSCode(process.env.VSCODE_VERSION)
+  : undefined;
 const candidates = [
+  downloaded,
   process.env.VSCODE_PATH,
   path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Microsoft VS Code', 'Code.exe'),
   path.join(process.env.ProgramFiles ?? '', 'Microsoft VS Code', 'Code.exe'),
