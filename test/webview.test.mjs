@@ -246,7 +246,10 @@ test('preview: exact pages show the PDF and follow the editor by heading', { ski
     await post(page, { type: 'scrollTo', line: source.split('\n').indexOf('## Section 40') });
     await page.waitForFunction(() => {
       const top = document.querySelector('#pdfScroll').getBoundingClientRect().top;
-      const span = [...document.querySelectorAll('.textLayer span')].find((el) => el.textContent === 'Section 40');
+      // Some fonts split a word over several elements, so look for where the heading starts.
+      const spans = [...document.querySelectorAll('.textLayer span')];
+      const span = spans.find((el, i) => el.textContent.trim() &&
+        spans.slice(i, i + 20).map((s) => s.textContent).join('').startsWith('Section 40'));
       return span && Math.abs(span.getBoundingClientRect().top - top) < 25;
     }, { timeout: 10000 });
     assert.deepEqual(errors, []);

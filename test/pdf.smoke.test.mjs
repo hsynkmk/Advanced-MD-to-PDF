@@ -74,6 +74,12 @@ async function openPdf(file) {
   return pdfjs.getDocument({ data: new Uint8Array(fs.readFileSync(file)), verbosity: 0 }).promise;
 }
 
+/**
+ * A page's text as a reader sees it. Chrome splits some fonts (such as the macOS
+ * system font) into several, so a word can arrive in pieces; real spaces are items too.
+ */
+const textOf = (items) => items.map((it) => it.str + (it.hasEOL ? ' ' : '')).join('').replace(/\s+/g, ' ').trim();
+
 test('feature showcase converts to a valid PDF with working diagrams and links', { skip, timeout: 180000 }, async () => {
   // Two conversions at once must share one browser launch (no leaked Chrome).
   const [light, dark] = await Promise.all([
@@ -96,7 +102,7 @@ test('feature showcase converts to a valid PDF with working diagrams and links',
   let internalLinks = 0;
   for (let i = 1; i <= doc.numPages; i++) {
     const page = await doc.getPage(i);
-    text += (await page.getTextContent()).items.map((it) => it.str).join(' ') + '\n';
+    text += textOf((await page.getTextContent()).items) + '\n';
     internalLinks += (await page.getAnnotations()).filter((a) => a.subtype === 'Link' && a.dest).length;
   }
   assert.match(text, /Feature Showcase/);
@@ -138,10 +144,11 @@ async function layout(name, source, { render = {}, options = {} } = {}) {
   for (let i = 1; i <= doc.numPages; i++) {
     const page = await doc.getPage(i);
     const { width, height } = page.getViewport({ scale: 1 });
-    const items = (await page.getTextContent()).items.filter((it) => it.str.trim());
+    const content = (await page.getTextContent()).items;
+    const items = content.filter((it) => it.str.trim());
     pages.push({
       width, height, items,
-      text: items.map((it) => it.str).join(' '),
+      text: textOf(content),
       right: Math.max(0, ...items.map((it) => it.transform[4] + it.width)),
     });
   }
@@ -158,7 +165,10 @@ test('wide tables never run off the page, in either mode', { skip, timeout: 1800
   const source = [12, 30, 45].map((n) => `## ${n}\n\n${columns(n, (i) => String(100000 + i))}`).join('\n\n') +
     `\n\n## Long\n\n${columns(4, () => long)}\n\nBody text of normal size.`;
   for (const tablesWide of ['wrap', 'shrink']) {
-    const { pages } = await layout(`wide-${tablesWide}`, source, { options: { tables: tablesWide } });
+    const { pages } = await layout(`wide-${tablesWide}`, source, {
+      render: { fonts: { body: 'Arial' } }, // how much fits depends on the font, so use the same one everywhere
+      options: { tables: tablesWide },
+    });
     const margin = 15 * 72 / 25.4;
     for (const page of pages) {
       assert.ok(page.right <= page.width - margin + 1, `${tablesWide}: text ends at ${page.right} of ${page.width}`);
@@ -167,7 +177,8 @@ test('wide tables never run off the page, in either mode', { skip, timeout: 1800
     assert.match(all.replace(/\s/g, ''), /Col45/, 'last column is present');
     assert.match(all, /\b100029\b/, 'numbers are not split in a 30-column table');
     // Chrome shrinks the whole document when anything overflows.
-    const body = pages.flatMap((p) => p.items).find((it) => it.str.startsWith('Body text'));
+    assert.match(all, /Body text of normal size\.$/);
+    const body = pages.at(-1).items.at(-1);
     assert.ok(Math.abs(body.transform[0] - 14 * 0.75) < 0.1, `body text keeps its size, got ${body.transform[0]}`);
   }
 });
@@ -221,7 +232,7 @@ test('cover page and merged files each start on their own page', { skip, timeout
   const doc = await openPdf(out);
   const texts = [];
   for (let i = 1; i <= doc.numPages; i++) {
-    texts.push((await (await doc.getPage(i)).getTextContent()).items.map((it) => it.str).join(' ').trim());
+    texts.push(textOf((await (await doc.getPage(i)).getTextContent()).items));
   }
   assert.equal(doc.numPages, 4, texts.join(' / '));
   assert.match(texts[0], /^My Book/);
