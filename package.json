@@ -525,7 +525,7 @@
     "@vscode/test-electron": "^4.0.0",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
-    "eslint": "^8.56.0",
+    "eslint": "^10.17.0",
     "typescript": "^5.3.0"
   },
   "dependencies": {
