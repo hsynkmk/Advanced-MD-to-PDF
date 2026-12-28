@@ -299,3 +299,7 @@ test('every setting and command is documented in the guide', () => {
     assert.ok(guide.includes(title), `docs/GUIDE.md mentions the command "${title}"`);
   }
 });
+
+test('the icon is small enough for the Marketplace', () => {
+  assert.ok(fs.statSync(path.join(root, manifest.icon)).size < 1024 * 1024, 'the Marketplace rejects icons over 1024 KB');
+});
