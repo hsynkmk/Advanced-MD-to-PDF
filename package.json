@@ -532,7 +532,7 @@
     "@puppeteer/browsers": "^3.3.3",
     "@vscode/markdown-it-katex": "^1.1.2",
     "highlight.js": "^11.11.1",
-    "markdown-it": "^14.0.0",
+    "markdown-it": "^15.2.1",
     "markdown-it-abbr": "^2.0.0",
     "markdown-it-anchor": "^9.2.0",
     "markdown-it-deflist": "^3.0.1",
