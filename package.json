@@ -545,7 +545,7 @@
     "markdown-it-sup": "^2.0.0",
     "markdown-it-table-of-contents": "^1.2.0",
     "mermaid": "^11.15.0",
-    "pdfjs-dist": "^5.4.394",
+    "pdfjs-dist": "^6.5.438",
     "puppeteer-core": "^26.3.0"
   }
 }
